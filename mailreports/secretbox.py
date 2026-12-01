@@ -9,6 +9,7 @@ contains nothing to generate codes with. Without SECRET_KEY they are stored as p
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import sqlite3
@@ -58,3 +59,27 @@ def migrate(conn: sqlite3.Connection, secret_key: str) -> None:
                           row["id"])
         elif secret_key:
             conn.execute("UPDATE users SET totp_secret = ? WHERE id = ?", (seal(secret_key, value), row["id"]))
+
+
+def migrate_notify(conn: sqlite3.Connection, secret_key: str, secret_fields: set[str]) -> None:
+    """Encrypt existing plain notification secrets in meta when SECRET_KEY is configured."""
+    if not secret_key:
+        return
+    row = conn.execute("SELECT value FROM meta WHERE key = 'notify_settings'").fetchone()
+    if not row or not row["value"]:
+        return
+    try:
+        raw = json.loads(row["value"])
+    except ValueError:
+        return
+    if not isinstance(raw, dict):
+        return
+    changed = False
+    for name in secret_fields:
+        value = raw.get(name)
+        if isinstance(value, str) and value and not value.startswith(PREFIX):
+            raw[name] = seal(secret_key, value)
+            changed = True
+    if changed:
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'notify_settings'",
+                     (json.dumps(raw, ensure_ascii=False),))

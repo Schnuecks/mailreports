@@ -3,12 +3,12 @@
 """Web app: pages, access check, background fetch."""
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import ipaddress
 import logging
 import math
-import os
 import re
 import secrets
 from contextlib import asynccontextmanager
@@ -17,18 +17,31 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, accounts, advice, dnscheck, dnswatch, i18n, notify, notifyconfig, queries, routes_auth, web
+from . import (
+    __version__,
+    accounts,
+    advice,
+    config,
+    dnscheck,
+    dnswatch,
+    i18n,
+    notify,
+    notifyconfig,
+    queries,
+    routes_auth,
+    web,
+)
 from . import sources as known
 from .explain import explain_record
 from .ingest import Outcome, ingest_payload
-from .parsing import Payload
+from .parsing import Budget, Payload
 from .service import Service
-from .sources import classify
+from .sources import classify, classify_ip
 
-logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+logging.basicConfig(level=config.env("LOG_LEVEL", "INFO").upper(),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("mailreports")
 
@@ -48,20 +61,28 @@ class _MaskSecrets(logging.Filter):
 logging.getLogger("uvicorn.access").addFilter(_MaskSecrets())
 
 MAX_UPLOAD = 20 * 1024 * 1024
+_UPLOADED_RE = re.compile(r"^\d+-\d+-\d+-\d+$")
 
 
 def _safe_name(name: str) -> str:
-    return re.sub(r"[^\w.!@-]", "_", name)[:150]
+    return re.sub(r"[^A-Za-z0-9_.!@-]", "_", name)[:150]
+
+
+def _prom_escape(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
 def _iso(ts) -> str:
-    return datetime.fromtimestamp(int(ts or 0), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return datetime.fromtimestamp(int(ts or 0), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 def _csv_cell(value):
     """Report data is untrusted: keep spreadsheet programs from running it as a formula."""
     text = "" if value is None else str(value)
-    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+    return "'" + text if text.lstrip(" ")[:1] in ("=", "+", "-", "@", "\t", "\r", "\n") else value
 # Reachable without a session (built-in accounts)
 PUBLIC_PATHS = ("/static/", "/login", "/setup", "/oidc/callback", "/lang/")
 # Only for admins
@@ -130,65 +151,79 @@ def create_app(service: Service | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ access and language
 
+    def _with_headers(response: Response) -> Response:
+        for name, value in headers.items():
+            response.headers.setdefault(name, value)
+        return response
+
+    def _resolve_auth(cookie_val: str):
+        with svc.db.connect() as con:
+            acc = accounts.resolve_session(con, cookie_val)
+            no_users = acc is None and not accounts.has_users(con)
+        return acc, no_users
+
     @app.middleware("http")
     async def guard(request: Request, call_next):
         path = request.url.path
         if path == "/healthz" or (path in ("/metrics", "/api/metrics") and _metrics_allowed(request)):
-            return await call_next(request)
+            return _with_headers(await call_next(request))
         if settings.trusted_proxies:
             try:
                 addr = ipaddress.ip_address(web.peer_ip(request))
             except ValueError:
                 addr = None
             if addr is None or not any(addr in net for net in settings.trusted_proxies):
-                return PlainTextResponse("Forbidden", status_code=403)
+                return _with_headers(PlainTextResponse("Forbidden", status_code=403))
         i18n.set_language(i18n.pick_language(request.cookies.get("lang"), settings.default_language,
                                              request.headers.get("accept-language")))
         request.state.user, request.state.account, request.state.is_admin = "", None, False
         if request.method == "POST" and not same_origin(request):
-            return PlainTextResponse("Forbidden: cross-site request", status_code=403)
+            return _with_headers(PlainTextResponse("Forbidden: cross-site request", status_code=403))
         if settings.auth_header:
             user = request.headers.get(settings.auth_header, "").strip()
             if not user:
-                return PlainTextResponse("Unauthorized: no login information from the proxy", status_code=401)
+                return _with_headers(PlainTextResponse("Unauthorized: no login information from the proxy",
+                                                       status_code=401))
             if settings.allowed_groups:
                 groups = {g.strip() for g in request.headers.get("Remote-Groups", "").split(",")}
                 if not groups & set(settings.allowed_groups):
-                    return PlainTextResponse("Forbidden: not in an allowed group", status_code=403)
+                    return _with_headers(PlainTextResponse("Forbidden: not in an allowed group", status_code=403))
             request.state.user = request.headers.get("Remote-Name", "").strip() or user
             request.state.is_admin = True
         elif settings.auth_disabled:
             request.state.is_admin = True
         else:
-            with svc.db.connect() as con:
-                acc = accounts.resolve_session(con, request.cookies.get(web.session_cookie(request, settings), ""))
-                no_users = acc is None and not accounts.has_users(con)
+            acc, no_users = await asyncio.to_thread(
+                _resolve_auth, request.cookies.get(web.session_cookie(request, settings), ""))
             if acc is not None:
                 request.state.account = acc
                 request.state.user = acc["display_name"] or acc["username"]
                 request.state.is_admin = bool(acc["is_admin"])
             elif not path.startswith(PUBLIC_PATHS):
                 if no_users:
-                    return RedirectResponse("/setup", status_code=303)
+                    return _with_headers(RedirectResponse("/setup", status_code=303))
                 if request.method == "GET":
                     target = path + (f"?{request.url.query}" if request.url.query else "")
-                    return RedirectResponse(f"/login?next={quote(target)}", status_code=303)
-                return PlainTextResponse("Unauthorized", status_code=401)
+                    return _with_headers(RedirectResponse(f"/login?next={quote(target)}", status_code=303))
+                return _with_headers(PlainTextResponse("Unauthorized", status_code=401))
         if path.startswith(ADMIN_PATHS) and not request.state.is_admin:
-            return web.render(request, "error.html", status=403,
-                              message=i18n._("Für diese Seite fehlt die Berechtigung."))
-        response = await call_next(request)
-        for name, value in headers.items():
-            response.headers.setdefault(name, value)
-        return response
+            return _with_headers(web.render(request, "error.html", status=403,
+                                            message=i18n._("Für diese Seite fehlt die Berechtigung.")))
+        return _with_headers(await call_next(request))
 
     def same_origin(request: Request) -> bool:
-        """Form posts only from our own pages (Sec-Fetch-Site, otherwise Origin against Host)."""
+        """Form posts only from our own pages (Sec-Fetch-Site, otherwise Origin or Referer against Host)."""
         site = request.headers.get("sec-fetch-site")
         if site:
             return site in ("same-origin", "none")
+        host = request.headers.get("host", "").lower()
         origin = request.headers.get("origin")
-        return not origin or urlsplit(origin).netloc == request.headers.get("host")
+        if origin:
+            return urlsplit(origin).netloc.lower() == host
+        referer = request.headers.get("referer")
+        if referer:
+            return urlsplit(referer).netloc.lower() == host
+        return True
 
     days_of, page_of, render = web.days_of, web.page_of, web.render
 
@@ -228,9 +263,10 @@ def create_app(service: Service | None = None) -> FastAPI:
         for key, help_text in names.items():
             lines += [f"# HELP mailreports_{key} {help_text}", f"# TYPE mailreports_{key} gauge"]
             for domain, windows in data["domains"].items():
+                escaped = _prom_escape(domain)
                 for window, values in windows.items():
                     if values.get(key) is not None:
-                        lines.append(f'mailreports_{key}{{domain="{domain}",window="{window}"}} {values[key]}')
+                        lines.append(f'mailreports_{key}{{domain="{escaped}",window="{window}"}} {values[key]}')
         lines += ["# HELP mailreports_reports Stored reports", "# TYPE mailreports_reports gauge",
                   f'mailreports_reports{{kind="dmarc"}} {data["reports"]["dmarc"]}',
                   f'mailreports_reports{{kind="tls"}} {data["reports"]["tls"]}',
@@ -254,9 +290,10 @@ def create_app(service: Service | None = None) -> FastAPI:
     @app.get("/")
     def overview(request: Request):
         days = days_of(request)
-        summaries = queries.domain_summaries(svc.db, days, svc.tz, settings.domains or None)
+        only = settings.domains or None
+        summaries = queries.domain_summaries(svc.db, days, svc.tz, only)
         problems = []
-        found = queries.problems(svc.db, days)
+        found = queries.problems(svc.db, days, only)
         info = svc.db.ip_info(sorted({p.record["source_ip"] for p in found}))
         for p in found:
             inf = info.get(p.record["source_ip"])
@@ -264,13 +301,14 @@ def create_app(service: Service | None = None) -> FastAPI:
             problems.append({"p": p, "ex": explain_record(p.record, verdict, inf, p.report)})
         return render(request, "overview.html", summaries=summaries, problems=problems,
                       counts=queries.counts(svc.db), last_fetch=svc.db.get_meta("last_fetch"),
-                      fetch_error=svc.db.get_meta("last_fetch_error"), imap=settings.imap_enabled)
+                      fetch_error=svc.db.get_meta("last_fetch_error") if web.is_admin(request) else "",
+                      imap=settings.imap_enabled)
 
     @app.get("/domain/{domain}")
     def domain_page(request: Request, domain: str):
         days = days_of(request)
         domain = domain.lower()
-        summaries = [s for s in queries.domain_summaries(svc.db, days, svc.tz) if s.domain == domain]
+        summaries = queries.domain_summaries(svc.db, days, svc.tz, only=[domain])
         if not summaries and domain not in queries.all_domains(svc.db):
             raise HTTPException(404)
         summary = summaries[0] if summaries else queries.DomainSummary(domain)
@@ -288,9 +326,10 @@ def create_app(service: Service | None = None) -> FastAPI:
         domain = domain.lower()
         if domain not in queries.all_domains(svc.db):
             raise HTTPException(404)
-        mailbox = settings.imap_user if "@" in settings.imap_user else ""
-        sections = dnscheck.check_domain(domain, queries.selectors_of(svc.db, domain), mailbox,
-                                         refresh=request.query_params.get("refresh") == "1")
+        admin = web.is_admin(request)
+        mailbox = settings.imap_user if (admin and "@" in settings.imap_user) else ""
+        refresh = request.query_params.get("refresh") == "1" and admin
+        sections = dnscheck.check_domain(domain, queries.selectors_of(svc.db, domain), mailbox, refresh=refresh)
         return render(request, "dns.html", domain=domain, sections=sections,
                       changes=dnswatch.recent(svc.db, domain), watch=svc.notify_settings().dns_watch == "on",
                       last_watch=svc.db.get_meta("last_dns_watch"), describe=dnswatch.describe)
@@ -334,7 +373,13 @@ def create_app(service: Service | None = None) -> FastAPI:
             verdict = classify(svc.sources, r, info)
             report = {"id": r["rep_id"], "domain": r["domain"], "adkim": r["adkim"], "aspf": r["aspf"]}
             items.append({"r": r, "verdict": verdict, "ex": explain_record(r, verdict, info, report)})
-        return render(request, "source.html", ip=ip, row=rows[0] if rows else None, info=info, items=items,
+        row = rows[0] if rows else None
+        if row is None:
+            matched = classify_ip(svc.sources, ip, info)
+            if matched:
+                row = queries.SourceRow(ip, info, source=matched)
+                row.kinds[matched.kind] = 1
+        return render(request, "source.html", ip=ip, row=row, info=info, items=items,
                       daily=queries.daily_of_ip(svc.db, ip, days, svc.tz),
                       saved=request.query_params.get("saved") == "1")
 
@@ -345,7 +390,7 @@ def create_app(service: Service | None = None) -> FastAPI:
 
     @app.get("/reports/{report_id}/raw")
     def report_raw(report_id: int):
-        rep, _records = queries.report_detail(svc.db, report_id)
+        rep = queries.report_header(svc.db, report_id)
         data = svc.db.raw_report("dmarc", report_id) if rep else None
         if data is None:
             raise HTTPException(404)
@@ -355,7 +400,7 @@ def create_app(service: Service | None = None) -> FastAPI:
 
     @app.get("/tls/{report_id}/raw")
     def tls_raw(report_id: int):
-        rep, _policies = queries.tls_detail(svc.db, report_id)
+        rep = queries.tls_header(svc.db, report_id)
         data = svc.db.raw_report("tls", report_id) if rep else None
         if data is None:
             raise HTTPException(404)
@@ -368,19 +413,26 @@ def create_app(service: Service | None = None) -> FastAPI:
         days = days_of(request)
         rows = queries.export_records(svc.db, days, request.query_params.get("domain", ""),
                                       request.query_params.get("org", ""), request.query_params.get("failed") == "1")
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(["begin_utc", "end_utc", "reporter", "report_id", "domain", "policy", "source_ip", "ptr",
-                         "country", "asn", "count", "disposition", "dkim", "spf", "dmarc_pass", "header_from",
-                         "envelope_from", "dkim_results", "spf_results"])
-        for r in rows:
-            values = [_iso(r["date_begin"]), _iso(r["date_end"]), r["org_name"], r["report_id"], r["domain"],
-                      r["p"], r["source_ip"], r["ptr"] or "", r["country"] or "", r["asn"] or "", r["count"],
-                      r["disposition"], r["dkim_eval"], r["spf_eval"], int(r["dmarc_pass"]), r["header_from"],
-                      r["envelope_from"], r["dkim"], r["spf"]]
-            writer.writerow([_csv_cell(v) for v in values])
-        return Response(buf.getvalue(), media_type="text/csv; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="dmarc-records-{days}d.csv"'})
+
+        def generate():
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["begin_utc", "end_utc", "reporter", "report_id", "domain", "policy", "source_ip", "ptr",
+                             "country", "asn", "count", "disposition", "dkim", "spf", "dmarc_pass", "header_from",
+                             "envelope_from", "dkim_results", "spf_results"])
+            yield buf.getvalue()
+            for r in rows:
+                buf.seek(0)
+                buf.truncate(0)
+                values = [_iso(r["date_begin"]), _iso(r["date_end"]), r["org_name"], r["report_id"], r["domain"],
+                          r["p"], r["source_ip"], r["ptr"] or "", r["country"] or "", r["asn"] or "", r["count"],
+                          r["disposition"], r["dkim_eval"], r["spf_eval"], int(r["dmarc_pass"]), r["header_from"],
+                          r["envelope_from"], r["dkim"], r["spf"]]
+                writer.writerow([_csv_cell(v) for v in values])
+                yield buf.getvalue()
+
+        return StreamingResponse(generate(), media_type="text/csv; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="dmarc-records-{days}d.csv"'})
 
     @app.get("/sources")
     def sources_page(request: Request):
@@ -415,23 +467,36 @@ def create_app(service: Service | None = None) -> FastAPI:
         if not web.check_csrf(request, str(form.get("csrf", ""))):
             raise HTTPException(403)
         values = {k: str(v)[:2000] for k, v in form.items() if k != "csrf"}
-        ip = values.pop("from_ip", "")
-        current = None
-        if source_id is not None:
+        raw_ip = values.pop("from_ip", "").strip()[:64]
+        try:
+            ip = str(ipaddress.ip_address(raw_ip)) if raw_ip else ""
+        except ValueError:
+            ip = ""
+
+        def _load_current():
+            if source_id is None:
+                return None
             with svc.db.connect() as con:
-                current = known.stored_source(con, source_id)
-            if current is None:
-                raise HTTPException(404)
+                return known.stored_source(con, source_id)
+
+        current = await asyncio.to_thread(_load_current)
+        if source_id is not None and current is None:
+            raise HTTPException(404)
         try:
             src = known.parse_form(values)
         except known.Invalid as exc:
             return known_source_page(request, current, status=400, error=i18n._(exc.message, **exc.params),
                                      error_field=exc.field, values=values, ip=ip)
         src.id = source_id
-        with svc.db.connect() as con:
-            known.save_source(con, src, request.state.user)
-        svc.reload_sources()
-        return RedirectResponse(f"/sources/{quote(ip)}?saved=1" if ip else "/sources?saved=1", status_code=303)
+
+        def _persist():
+            with svc.db.connect() as con:
+                known.save_source(con, src, request.state.user)
+            svc.reload_sources()
+
+        await asyncio.to_thread(_persist)
+        return RedirectResponse(f"/sources/{quote(ip, safe='')}?saved=1" if ip else "/sources?saved=1",
+                                status_code=303)
 
     @app.get("/known-sources/new")
     def known_source_new(request: Request):
@@ -486,12 +551,17 @@ def create_app(service: Service | None = None) -> FastAPI:
 
     @app.get("/status")
     def status_page(request: Request):
+        admin = web.is_admin(request)
         summary = (svc.db.get_meta("last_fetch_summary") or "0|0|0|0|0").split("|")
-        return render(request, "status.html", mails=queries.recent_mails(svc.db), counts=queries.counts(svc.db),
-                      last_fetch=svc.db.get_meta("last_fetch"), last_ok=svc.db.get_meta("last_fetch_ok"),
-                      fetch_error=svc.db.get_meta("last_fetch_error"), summary=summary,
-                      notify_error=svc.db.get_meta("last_notify_error"), settings=svc.notify_settings(),
-                      geo=svc.geo, sources=svc.sources, uploaded=request.query_params.get("uploaded"),
+        uploaded = request.query_params.get("uploaded", "")
+        if not _UPLOADED_RE.match(uploaded):
+            uploaded = ""
+        return render(request, "status.html", mails=queries.recent_mails(svc.db) if admin else [],
+                      counts=queries.counts(svc.db), last_fetch=svc.db.get_meta("last_fetch"),
+                      last_ok=svc.db.get_meta("last_fetch_ok"),
+                      fetch_error=svc.db.get_meta("last_fetch_error") if admin else "", summary=summary,
+                      notify_error=svc.db.get_meta("last_notify_error") if admin else "",
+                      settings=svc.notify_settings(), geo=svc.geo, sources=svc.sources, uploaded=uploaded,
                       sources_name=Path(settings.sources_file).name if settings.sources_file else "")
 
     def settings_page(request: Request, status: int = 200, **ctx):
@@ -514,7 +584,7 @@ def create_app(service: Service | None = None) -> FastAPI:
         values = {k: str(v) for k, v in form.items() if k in notifyconfig.NOTIFY_VARS}
         clear = {k[len("clear_"):] for k in form if k.startswith("clear_")}
         try:
-            notifyconfig.save(svc.db, settings, values, clear)
+            await asyncio.to_thread(notifyconfig.save, svc.db, settings, values, clear)
         except notifyconfig.Invalid as exc:
             return settings_page(request, status=400, error=i18n._(exc.message, **exc.params),
                                  error_field=exc.field, values=values)
@@ -522,7 +592,8 @@ def create_app(service: Service | None = None) -> FastAPI:
             current = svc.notify_settings()
             if not current.notify_enabled:
                 return settings_page(request, error=i18n._("Es ist noch kein Kanal vollständig eingerichtet."))
-            return settings_page(request, results=notify.send_test(svc.db, current))
+            results = await asyncio.to_thread(notify.send_test, svc.db, current)
+            return settings_page(request, results=results)
         return RedirectResponse("/settings?saved=1", status_code=303)
 
     @app.post("/fetch")
@@ -538,13 +609,21 @@ def create_app(service: Service | None = None) -> FastAPI:
         if not web.check_csrf(request, csrf):
             raise HTTPException(403)
         total = Outcome()
+        payloads: list[Payload] = []
         for f in files[:50]:
             data = await f.read(MAX_UPLOAD + 1)
             if len(data) > MAX_UPLOAD:
                 total.errors.append(f"{f.filename}: too large")
                 continue
-            total.merge(ingest_payload(svc.db, Payload(f.filename or "upload", data), domains=settings.domains))
-        svc.after_import(total)
+            payloads.append(Payload(f.filename or "upload", data))
+
+        def _ingest_all():
+            budget = Budget()
+            for payload in payloads:
+                total.merge(ingest_payload(svc.db, payload, budget=budget, domains=settings.domains))
+            svc.after_import(total)
+
+        await asyncio.to_thread(_ingest_all)
         return RedirectResponse(
             f"/status?uploaded={len(total.new_dmarc)}-{len(total.new_tls)}-{total.duplicates}-{len(total.errors)}",
             status_code=303)
@@ -552,12 +631,13 @@ def create_app(service: Service | None = None) -> FastAPI:
     @app.get("/lang/{code}")
     def set_lang(request: Request, code: str):
         ref = urlsplit(request.headers.get("referer", ""))
-        same_host = ref.netloc and ref.netloc == request.headers.get("host")
+        same_host = ref.netloc and ref.netloc.lower() == request.headers.get("host", "").lower()
         target = (ref.path or "/") + (f"?{ref.query}" if ref.query else "") if same_host else "/"
         resp = RedirectResponse(web.safe_next(target), status_code=303)
         lang = next((known for known in i18n.LANGUAGES if known == code), None)
         if lang:
-            resp.set_cookie("lang", lang, max_age=365 * 86400, samesite="lax", httponly=True)
+            resp.set_cookie("lang", lang, max_age=365 * 86400, samesite="lax", httponly=True,
+                            secure=web.cookie_secure(request, settings))
         return resp
 
     @app.exception_handler(404)

@@ -33,7 +33,18 @@ log = logging.getLogger(__name__)
 FLOW_SECONDS = 300
 DISCOVERY_SECONDS = 3600
 HTTP_TIMEOUT = 10
+MAX_HTTP_BYTES = 1024 * 1024
 SCOPES = "openid profile email groups"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise OidcError(FAILED)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 class OidcError(Exception):
@@ -63,8 +74,11 @@ def _http_json(url: str, data: dict[str, str] | None = None, token: str = "") ->
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:  # noqa: S310 - https only, see above
-            return json.loads(resp.read().decode())
+        with _OPENER.open(req, timeout=HTTP_TIMEOUT) as resp:  # noqa: S310 - https only, redirects disabled
+            data = json.loads(resp.read(MAX_HTTP_BYTES).decode())
+            if not isinstance(data, dict):
+                raise OidcError(FAILED)
+            return data
     except (urllib.error.URLError, ValueError, TimeoutError) as exc:
         log.warning("OIDC request to %s failed: %s", url, exc)
         raise OidcError(FAILED) from exc
@@ -83,6 +97,12 @@ def discovery(issuer: str) -> dict:
     for key in ("issuer", "authorization_endpoint", "token_endpoint"):
         if not isinstance(doc.get(key), str):
             raise OidcError(FAILED)
+    if doc["issuer"].rstrip("/") != issuer.rstrip("/"):
+        log.warning("OIDC discovery issuer mismatch: expected %s, got %s", issuer, doc["issuer"])
+        raise OidcError(FAILED)
+    if not doc["authorization_endpoint"].startswith("https://") or not doc["token_endpoint"].startswith("https://"):
+        log.warning("OIDC endpoints must use HTTPS")
+        raise OidcError(FAILED)
     with _discovery_lock:
         _discovery[issuer] = (time.time() + DISCOVERY_SECONDS, doc)
     return doc
@@ -117,17 +137,19 @@ def start_flow(conn: sqlite3.Connection, cfg: Settings, base_url: str, next_url:
 
 
 def take_flow(conn: sqlite3.Connection, state: str) -> sqlite3.Row | None:
-    row = conn.execute("SELECT * FROM oidc_flows WHERE state_hash = ?", (token_hash(state),)).fetchone()
+    row = conn.execute("DELETE FROM oidc_flows WHERE state_hash = ? RETURNING *", (token_hash(state),)).fetchone()
     if row is None:
         return None
-    conn.execute("DELETE FROM oidc_flows WHERE id = ?", (row["id"],))
     return row if row["expires_at"] >= now() else None
 
 
 def _jwt_payload(token: str) -> dict:
     try:
         payload = token.split(".")[1]
-        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if not isinstance(data, dict):
+            raise OidcError(FAILED)
+        return data
     except (IndexError, ValueError) as exc:
         raise OidcError(FAILED) from exc
 
@@ -144,7 +166,8 @@ def exchange(cfg: Settings, base_url: str, flow: sqlite3.Row, code: str) -> dict
     claims = _jwt_payload(id_token)
     aud = claims.get("aud")
     audiences = aud if isinstance(aud, list) else [aud]
-    if (claims.get("iss") != doc["issuer"] or cfg.oidc_client_id not in audiences
+    azp_ok = len(audiences) <= 1 or claims.get("azp") == cfg.oidc_client_id
+    if (claims.get("iss") != doc["issuer"] or cfg.oidc_client_id not in audiences or not azp_ok
             or not isinstance(claims.get("exp"), int | float) or claims["exp"] < time.time()
             or not secrets.compare_digest(str(claims.get("nonce", "")), flow["nonce"]) or not claims.get("sub")):
         log.warning("OIDC id_token rejected (issuer, audience, expiry or nonce)")
@@ -173,7 +196,7 @@ def person(claims: dict[str, Any]) -> Person:
     username = str(claims.get("preferred_username") or email.split("@")[0] or "")
     return Person(sub=str(claims["sub"]), username=re.sub(r"[^\w.@-]", "", username)[:64], email=email[:200],
                   email_verified=claims.get("email_verified") is True, name=str(claims.get("name") or "")[:100],
-                  groups=tuple(str(g) for g in groups) if isinstance(groups, list) else ())
+                  groups=tuple(str(g) for g in groups if str(g)) if isinstance(groups, list) else ())
 
 
 def user_for(conn: sqlite3.Connection, cfg: Settings, who: Person) -> sqlite3.Row:
@@ -183,7 +206,9 @@ def user_for(conn: sqlite3.Connection, cfg: Settings, who: Person) -> sqlite3.Ro
     Administrator accounts are never matched automatically: a provider that lets people pick
     their own name or address could otherwise hand out an admin account. Admins link their
     provider account themselves on the account page."""
-    if cfg.oidc_allowed_group and cfg.oidc_allowed_group not in who.groups and cfg.oidc_admin_group not in who.groups:
+    in_allowed = cfg.oidc_allowed_group in who.groups
+    in_admin = bool(cfg.oidc_admin_group) and cfg.oidc_admin_group in who.groups
+    if cfg.oidc_allowed_group and not (in_allowed or in_admin):
         raise OidcError(NO_ACCOUNT)
     row = conn.execute("SELECT * FROM users WHERE oidc_sub = ?", (who.sub,)).fetchone()
     if row is None and who.email and who.email_verified:

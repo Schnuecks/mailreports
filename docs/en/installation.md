@@ -23,7 +23,8 @@ mkdir mailreports && cd mailreports
 curl -O https://raw.githubusercontent.com/Schnuecks/mailreports/main/compose.yaml
 curl -o .env https://raw.githubusercontent.com/Schnuecks/mailreports/main/.env.example
 curl -o sources.toml https://raw.githubusercontent.com/Schnuecks/mailreports/main/sources.example.toml
-mkdir secrets && printf '%s' 'your-imap-password' > secrets/imap_password.txt
+mkdir data secrets && sudo chown 10001 data
+printf '%s' 'your-imap-password' > secrets/imap_password.txt
 ```
 
 Fill in `IMAP_HOST` and `IMAP_USER` in `.env`, describe your own mail server in
@@ -35,10 +36,8 @@ docker compose exec mailreports python -m mailreports check   # tests the IMAP l
 ```
 
 The page is at http://localhost:8080. The first fetch runs right after the start, then every
-15 minutes (`FETCH_INTERVAL`).
-
-The container runs as user 10001. If you bind-mount `./data`, make it writable for that
-user: `sudo chown 10001 data`.
+15 minutes (`FETCH_INTERVAL`). The container runs as user 10001, so `./data` must be writable
+for that UID (`sudo chown 10001 data`).
 
 ## 3. Behind a reverse proxy with login
 
@@ -65,9 +64,8 @@ header itself. Find the address the requests really come from in the container l
 compose logs mailreports` shows the client address of every request): for a proxy container
 that is its IP in the shared network, for a proxy with `network_mode: host` it is the
 gateway of that network (e.g. `172.20.0.1`). `AUTH_HEADER` without `TRUSTED_PROXIES` is
-refused at start, and a whole trusted network causes a warning in the log.
-`compose.traefik.yml` shows a complete example. The display name comes from `Remote-Name`,
-if set.
+refused at start, and a whole trusted network causes a warning in the log. The display name
+comes from `Remote-Name`, if set.
 
 ## 4. GeoIP (optional)
 

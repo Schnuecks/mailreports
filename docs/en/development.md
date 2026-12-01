@@ -9,7 +9,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 ```
 
-Start it with demo data – 45 days of reports for `example.org` and `example.net`, using
+Start it with demo data – 30 days of reports for `example.org` and `example.net`, using
 documentation addresses only:
 
 ```bash
@@ -35,9 +35,10 @@ and arm64, starts it once and scans it with Trivy.
 
 ## Translations
 
-The German texts in the code are also the keys. `mailreports/locales/en.json` maps them to
-English; a missing entry shows the German text. Placeholders are in curly braces and must
-appear in the translation as well (a test checks this):
+The German texts in the code are also the keys. `mailreports/locales/` contains the
+translation catalogs (`en.json`, `es.json`, `fr.json`, `it.json`, `nl.json`); add new keys
+to all of them (`tools/i18n_extract.py` fails if any catalog is missing a key). Placeholders
+are in curly braces and must appear in the translation as well (a test checks this):
 
 ```python
 _("{n} Mails", n=3)

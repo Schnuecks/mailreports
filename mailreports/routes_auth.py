@@ -19,7 +19,6 @@ from .i18n import N_, _
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-OIDC_COOKIE = "mailreports_oidc"
 PAGE_SIZE = 25
 
 
@@ -39,6 +38,15 @@ def _require_accounts(request: Request) -> None:
 def _require_csrf(request: Request, token: str) -> None:
     if not web.check_csrf(request, token):
         raise HTTPException(403)
+
+
+def _require_admin(request: Request) -> None:
+    if not web.is_admin(request):
+        raise HTTPException(403)
+
+
+def _delete_cookie(resp: Response, request: Request, name: str) -> None:
+    resp.delete_cookie(name, httponly=True, secure=web.cookie_secure(request, _cfg(request)), samesite="lax")
 
 
 def _me(request: Request):
@@ -97,7 +105,7 @@ def setup_submit(request: Request, code: str = Form(""), username: str = Form(""
 
     if svc.limiter.blocked(ip):
         return page(TOO_MANY, 429)
-    with svc.db.connect() as con:
+    with svc.db.write() as con:
         if accounts.has_users(con):
             return redirect("/")
         if not accounts.setup_code_valid(con, code):
@@ -128,7 +136,7 @@ def login_form(request: Request, next: str = "/"):
 def login_submit(request: Request, username: str = Form(""), password: str = Form(""), next: str = Form("/")):
     _require_accounts(request)
     svc, ip, username = _svc(request), web.client_ip(request), username.strip()[:64]
-    with svc.db.connect() as con:
+    with svc.db.write() as con:
         if svc.limiter.blocked(ip, username, known_ip=accounts.known_login_ip(con, username, ip)):
             return _login_page(request, next, _(TOO_MANY), 429)
         user = accounts.authenticate(con, username, password) if username and password else None
@@ -156,10 +164,14 @@ def _code_page(request: Request, con, user, pending: str, next_url: str, error: 
 def login_code_submit(request: Request, pending: str = Form(""), code: str = Form(""), next: str = Form("/")):
     _require_accounts(request)
     svc, ip = _svc(request), web.client_ip(request)
-    with svc.db.connect() as con:
+    if svc.limiter.blocked(ip):
+        return _login_page(request, next, _(TOO_MANY), 429)
+    with svc.db.write() as con:
         user = accounts.resolve_pending_login(con, pending)
         if user is None:
             return _login_page(request, next, _(oidc.EXPIRED), 401)
+        if svc.limiter.blocked(ip, user["username"], known_ip=accounts.known_login_ip(con, user["username"], ip)):
+            return _login_page(request, next, _(TOO_MANY), 429)
         ok = (user["totp_enabled"] and totp.verify_user_code(con, user, code, svc.settings.secret_key)) \
             or accounts.use_recovery_code(con, user["id"], code)
         if ok:
@@ -179,10 +191,15 @@ def _json_error(message: str, status: int = 400) -> JSONResponse:
 @router.post("/login/code/passkey/options")
 def second_passkey_options(request: Request, body: dict[str, Any] = Body(...)):
     _require_accounts(request)
-    with _svc(request).db.connect() as con:
+    svc, ip = _svc(request), web.client_ip(request)
+    if svc.limiter.blocked(ip):
+        return _json_error(TOO_MANY, 429)
+    with svc.db.connect() as con:
         user = accounts.resolve_pending_login(con, str(body.get("pending", "")), count_attempt=False)
         if user is None:
             return _json_error(oidc.EXPIRED, 401)
+        if svc.limiter.blocked(ip, user["username"], known_ip=accounts.known_login_ip(con, user["username"], ip)):
+            return _json_error(TOO_MANY, 429)
         return passkeys.authentication_options(con, _rp(request)[0], user["id"])
 
 
@@ -190,19 +207,25 @@ def second_passkey_options(request: Request, body: dict[str, Any] = Body(...)):
 def second_passkey(request: Request, body: dict[str, Any] = Body(...)):
     _require_accounts(request)
     svc, ip = _svc(request), web.client_ip(request)
+    if svc.limiter.blocked(ip):
+        return _json_error(TOO_MANY, 429)
     rp_id, origin = _rp(request)
-    with svc.db.connect() as con:
+    with svc.db.write() as con:
         user = accounts.resolve_pending_login(con, str(body.get("pending", "")))
         if user is None:
             return _json_error(oidc.EXPIRED, 401)
+        if svc.limiter.blocked(ip, user["username"], known_ip=accounts.known_login_ip(con, user["username"], ip)):
+            return _json_error(TOO_MANY, 429)
         try:
             passkeys.authenticate(con, str(body.get("token", "")), body.get("credential") or {}, rp_id, origin,
                                   user["id"])
         except passkeys.PasskeyError as exc:
+            svc.limiter.failure(ip, user["username"])
             accounts.log_login(con, user["username"], user["id"], ip, False, "passkey failed")
             return _json_error(passkeys.public_message(exc))
         accounts.finish_pending_login(con, user["p_id"])
         accounts.log_login(con, user["username"], user["id"], ip, True, "2FA passkey")
+        svc.limiter.success(ip, user["username"])
         return _start_session(request, con, user["id"], str(body.get("next", "/")))
 
 
@@ -222,7 +245,7 @@ def passkey_login(request: Request, body: dict[str, Any] = Body(...)):
     rp_id, origin = _rp(request)
     if svc.limiter.blocked(ip):
         return _json_error(TOO_MANY, 429)
-    with svc.db.connect() as con:
+    with svc.db.write() as con:
         try:
             user_id = passkeys.authenticate(con, str(body.get("token", "")), body.get("credential") or {}, rp_id,
                                             origin)
@@ -232,6 +255,8 @@ def passkey_login(request: Request, body: dict[str, Any] = Body(...)):
             return _json_error(passkeys.public_message(exc))
         user = con.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if user is None or not user["enabled"]:
+            accounts.log_login(con, user["username"] if user else "", user_id if user else None, ip, False,
+                               "account disabled")
             return _json_error(oidc.DISABLED, 403)
         accounts.log_login(con, user["username"], user["id"], ip, True, "passkey")
         return _start_session(request, con, user["id"], str(body.get("next", "/")))
@@ -254,7 +279,7 @@ def oidc_start(request: Request, next: str = "/"):
         return _login_page(request, next, _(oidc.public_message(exc)), 502)
     resp = RedirectResponse(url, status_code=303)
     # Binds the return to this browser; otherwise someone could slip in a foreign sign-in
-    resp.set_cookie(OIDC_COOKIE, state, max_age=oidc.FLOW_SECONDS, httponly=True,
+    resp.set_cookie(web.oidc_cookie(request, cfg), state, max_age=oidc.FLOW_SECONDS, httponly=True,
                     secure=web.cookie_secure(request, cfg), samesite="lax")
     return resp
 
@@ -263,35 +288,45 @@ def oidc_start(request: Request, next: str = "/"):
 def oidc_callback(request: Request, state: str = "", code: str = "", error: str = ""):
     _require_accounts(request)
     svc, cfg, ip = _svc(request), _cfg(request), web.client_ip(request)
-    if not cfg.oidc_enabled or not state or not secrets.compare_digest(request.cookies.get(OIDC_COOKIE, ""), state):
-        return _login_page(request, "/", _(oidc.EXPIRED), 401)
-    with svc.db.connect() as con:
+    cname = web.oidc_cookie(request, cfg)
+    if not cfg.oidc_enabled or not state or not secrets.compare_digest(request.cookies.get(cname, ""), state):
+        resp = _login_page(request, "/", _(oidc.EXPIRED), 401)
+        _delete_cookie(resp, request, cname)
+        return resp
+    with svc.db.write() as con:
         flow = oidc.take_flow(con, state)
     if flow is None:
-        return _login_page(request, "/", _(oidc.EXPIRED), 401)
+        resp = _login_page(request, "/", _(oidc.EXPIRED), 401)
+        _delete_cookie(resp, request, cname)
+        return resp
     if flow["link_user_id"] is not None:
         return _oidc_link_callback(request, flow, code, error)
     try:
         if error or not code:
             raise oidc.OidcError(oidc.FAILED)
         who = oidc.person(oidc.exchange(cfg, str(request.base_url), flow, code))
-        with svc.db.connect() as con:
+        with svc.db.write() as con:
             user = oidc.user_for(con, cfg, who)
             accounts.log_login(con, user["username"], user["id"], ip, True, "SSO")
             resp = _start_session(request, con, user["id"], flow["next"])
     except oidc.OidcError as exc:
         with svc.db.connect() as con:
             accounts.log_login(con, "", None, ip, False, f"SSO: {exc}")
-        return _login_page(request, "/", _(oidc.public_message(exc)), 401)
-    resp.delete_cookie(OIDC_COOKIE)
+        resp = _login_page(request, "/", _(oidc.public_message(exc)), 401)
+        _delete_cookie(resp, request, cname)
+        return resp
+    _delete_cookie(resp, request, cname)
     return resp
 
 
 def _oidc_link_callback(request: Request, flow, code: str, error: str) -> Response:
     """Return from the provider after "link with …" on the account page."""
+    cname = web.oidc_cookie(request, _cfg(request))
     me = web.account(request)
     if me is None or me["id"] != flow["link_user_id"]:
-        return _login_page(request, "/", _(oidc.EXPIRED), 401)
+        resp = _login_page(request, "/", _(oidc.EXPIRED), 401)
+        _delete_cookie(resp, request, cname)
+        return resp
     try:
         if error or not code:
             raise oidc.OidcError(oidc.FAILED)
@@ -300,10 +335,10 @@ def _oidc_link_callback(request: Request, flow, code: str, error: str) -> Respon
             oidc.link(con, _cfg(request), me["id"], who)
     except oidc.OidcError as exc:
         resp = _account_page(request, _(oidc.public_message(exc)), 400)
-        resp.delete_cookie(OIDC_COOKIE)
+        _delete_cookie(resp, request, cname)
         return resp
     resp = redirect("/account", "linked")
-    resp.delete_cookie(OIDC_COOKIE)
+    _delete_cookie(resp, request, cname)
     return resp
 
 
@@ -320,7 +355,7 @@ def oidc_link_start(request: Request, csrf: str = Form("")):
     except oidc.OidcError as exc:
         return _account_page(request, _(oidc.public_message(exc)), 502)
     resp = RedirectResponse(url, status_code=303)
-    resp.set_cookie(OIDC_COOKIE, state, max_age=oidc.FLOW_SECONDS, httponly=True,
+    resp.set_cookie(web.oidc_cookie(request, cfg), state, max_age=oidc.FLOW_SECONDS, httponly=True,
                     secure=web.cookie_secure(request, cfg), samesite="lax")
     return resp
 
@@ -344,7 +379,7 @@ def logout(request: Request, csrf: str = Form("")):
     with _svc(request).db.connect() as con:
         accounts.end_session(con, request.cookies.get(name, ""))
     resp = redirect("/login")
-    resp.delete_cookie(name)
+    _delete_cookie(resp, request, name)
     return resp
 
 
@@ -391,6 +426,18 @@ def _password_ok(con, me, password: str) -> bool:
     return accounts.authenticate(con, me["username"], password) is not None
 
 
+def _check_password(request: Request, con, me, password: str) -> Response | None:
+    """Rate-limited check of the current password for sensitive account actions."""
+    svc, ip = _svc(request), web.client_ip(request)
+    if svc.limiter.blocked(ip, me["username"], known_ip=accounts.known_login_ip(con, me["username"], ip)):
+        return _account_page(request, _(TOO_MANY), 429)
+    if not _password_ok(con, me, password):
+        svc.limiter.failure(ip, me["username"])
+        return _account_page(request, _("Das aktuelle Passwort stimmt nicht."), 400)
+    svc.limiter.success(ip, me["username"])
+    return None
+
+
 @router.post("/account/password")
 def account_password(request: Request, csrf: str = Form(""), current: str = Form(""), password: str = Form(""),
                      repeat: str = Form("")):
@@ -398,8 +445,9 @@ def account_password(request: Request, csrf: str = Form(""), current: str = Form
     _require_csrf(request, csrf)
     me = _me(request)
     with _svc(request).db.connect() as con:
-        if not _password_ok(con, me, current):
-            return _account_page(request, _("Das aktuelle Passwort stimmt nicht."), 400)
+        err = _check_password(request, con, me, current)
+        if err is not None:
+            return err
         problem = accounts.password_problem(password)
         if problem:
             return _account_page(request, _(problem), 400)
@@ -423,10 +471,15 @@ def totp_start(request: Request, csrf: str = Form("")):
     _require_accounts(request)
     _require_csrf(request, csrf)
     me = _me(request)
+    if me["totp_enabled"]:
+        raise HTTPException(403)
     secret = totp.new_secret()
     with _svc(request).db.connect() as con:
-        con.execute("UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?",
-                    (secretbox.seal(_cfg(request).secret_key, secret), me["id"]))
+        cur = con.execute("UPDATE users SET totp_secret = ?, totp_enabled = 0, totp_last_step = 0"
+                          " WHERE id = ? AND totp_enabled = 0",
+                          (secretbox.seal(_cfg(request).secret_key, secret), me["id"]))
+        if cur.rowcount != 1:
+            raise HTTPException(403)
     return _totp_page(request, secret)
 
 
@@ -464,8 +517,9 @@ def totp_recovery(request: Request, csrf: str = Form(""), password: str = Form("
     _require_csrf(request, csrf)
     me = _me(request)
     with _svc(request).db.connect() as con:
-        if not _password_ok(con, me, password):
-            return _account_page(request, _("Das aktuelle Passwort stimmt nicht."), 400)
+        err = _check_password(request, con, me, password)
+        if err is not None:
+            return err
         if not accounts.second_factor_required(con, me):
             return redirect("/account")
         codes = accounts.new_recovery_codes(con, me["id"])
@@ -478,8 +532,9 @@ def totp_disable(request: Request, csrf: str = Form(""), password: str = Form(""
     _require_csrf(request, csrf)
     me = _me(request)
     with _svc(request).db.connect() as con:
-        if not _password_ok(con, me, password):
-            return _account_page(request, _("Das aktuelle Passwort stimmt nicht."), 400)
+        err = _check_password(request, con, me, password)
+        if err is not None:
+            return err
         accounts.disable_totp(con, me["id"])
     return redirect("/account", "totp_off")
 
@@ -541,6 +596,7 @@ def _users_page(request: Request, error: str = "", status: int = 200, form: dict
 
 @router.get("/users")
 def users_list(request: Request):
+    _require_admin(request)
     return _users_page(request)
 
 
@@ -548,13 +604,14 @@ def users_list(request: Request):
 def users_create(request: Request, csrf: str = Form(""), username: str = Form(""), password: str = Form(""),
                  display_name: str = Form(""), email: str = Form(""), is_admin: str = Form("")):
     _require_accounts(request)
+    _require_admin(request)
     _require_csrf(request, csrf)
     username = username.strip()
     form = {"username": username, "display_name": display_name, "email": email, "is_admin": bool(is_admin)}
     problem = accounts.username_problem(username) or accounts.password_problem(password)
     if problem:
         return _users_page(request, _(problem), 400, form)
-    with _svc(request).db.connect() as con:
+    with _svc(request).db.write() as con:
         if con.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
             return _users_page(request, _("Diesen Benutzernamen gibt es schon."), 400, form)
         accounts.create_user(con, username, password, is_admin=bool(is_admin), display_name=display_name.strip()[:100],
@@ -580,6 +637,7 @@ def _user_page(request: Request, user_id: int, error: str = "", status: int = 20
 @router.get("/users/{user_id}")
 def users_detail(request: Request, user_id: int):
     _require_accounts(request)
+    _require_admin(request)
     return _user_page(request, user_id)
 
 
@@ -587,9 +645,10 @@ def users_detail(request: Request, user_id: int):
 def users_update(request: Request, user_id: int, csrf: str = Form(""), display_name: str = Form(""),
                  email: str = Form(""), is_admin: str = Form(""), enabled: str = Form(""), password: str = Form("")):
     _require_accounts(request)
+    _require_admin(request)
     _require_csrf(request, csrf)
     me = _me(request)
-    with _svc(request).db.connect() as con:
+    with _svc(request).db.write() as con:
         target = _target(con, user_id)
         make_admin, active = bool(is_admin), bool(enabled)
         if target["id"] == me["id"] and (not make_admin or not active):
@@ -612,6 +671,7 @@ def users_update(request: Request, user_id: int, csrf: str = Form(""), display_n
 @router.post("/users/{user_id}/2fa/reset")
 def users_reset_factors(request: Request, user_id: int, csrf: str = Form("")):
     _require_accounts(request)
+    _require_admin(request)
     _require_csrf(request, csrf)
     with _svc(request).db.connect() as con:
         _target(con, user_id)
@@ -622,9 +682,10 @@ def users_reset_factors(request: Request, user_id: int, csrf: str = Form("")):
 @router.post("/users/{user_id}/delete")
 def users_delete(request: Request, user_id: int, csrf: str = Form("")):
     _require_accounts(request)
+    _require_admin(request)
     _require_csrf(request, csrf)
     me = _me(request)
-    with _svc(request).db.connect() as con:
+    with _svc(request).db.write() as con:
         target = _target(con, user_id)
         if target["id"] == me["id"]:
             return _user_page(request, user_id, _("Das eigene Konto kann nicht gelöscht werden."), 400)
@@ -637,6 +698,7 @@ def users_delete(request: Request, user_id: int, csrf: str = Form("")):
 @router.get("/sign-ins")
 def sign_ins(request: Request):
     _require_accounts(request)
+    _require_admin(request)
     page = web.page_of(request)
     with _svc(request).db.connect() as con:
         total = con.execute("SELECT COUNT(*) FROM login_events").fetchone()[0]

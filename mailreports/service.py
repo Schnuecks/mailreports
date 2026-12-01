@@ -42,6 +42,8 @@ class Service:
             raise SystemExit("OIDC_ISSUER must be an https:// address.")
         self.limiter = accounts.LoginLimiter()
         self.db = Database(self.settings.db_path)
+        with self.db.write() as con:
+            secretbox.migrate_notify(con, s.secret_key, notifyconfig.SECRETS)
         if s.accounts_enabled:
             self._prepare_accounts()
         self.file_sources = load_sources(self.settings.sources_file)
@@ -91,7 +93,10 @@ class Service:
         except Exception:  # enrichment is optional, never block storing reports
             log.exception("IP enrichment failed")
         if outcome.new_dmarc or outcome.new_tls:
-            notify.notify(self.db, self.notify_settings(), self.sources, outcome.new_dmarc, outcome.new_tls)
+            try:
+                notify.notify(self.db, self.notify_settings(), self.sources, outcome.new_dmarc, outcome.new_tls)
+            except Exception:
+                log.exception("Notification delivery failed")
 
     def run_once(self) -> fetch.FetchResult | None:
         if not self.settings.imap_enabled:
@@ -123,22 +128,31 @@ class Service:
         now = int(time.time())
         s = self.notify_settings()
         if s.digest == "weekly" and s.notify_enabled:
-            local = datetime.fromtimestamp(now, web.zone(s.timezone))
-            week = local.strftime("%G-W%V")
-            if local.weekday() == s.digest_weekday and local.hour >= 8 and self.db.get_meta("last_digest") != week:
-                if notify.send_digest(self.db, s, self.sources, web.zone(s.timezone)):
-                    self.db.set_meta("last_digest", week)
+            try:
+                local = datetime.fromtimestamp(now, web.zone(s.timezone))
+                week = local.strftime("%G-W%V")
+                if local.weekday() == s.digest_weekday and local.hour >= 8 and self.db.get_meta("last_digest") != week:
+                    if notify.send_digest(self.db, s, self.sources, web.zone(s.timezone)):
+                        self.db.set_meta("last_digest", week)
+            except Exception:
+                log.exception("weekly digest failed")
         if s.dns_watch == "on" and now - int(self.db.get_meta("last_dns_watch", "0") or 0) >= 86400:
-            self.db.set_meta("last_dns_watch", str(now))
-            changes = dnswatch.check(self.db, s)
-            if changes:
-                dnswatch.report(self.db, s, changes)
+            try:
+                changes = dnswatch.check(self.db, s)
+                self.db.set_meta("last_dns_watch", str(now))
+                if changes:
+                    dnswatch.report(self.db, s, changes)
+            except Exception:
+                log.exception("daily DNS watch failed")
         if now - int(self.db.get_meta("last_housekeeping", "0") or 0) >= 86400:
-            removed = self.db.housekeeping(self.settings.retention_days)
-            self.db.set_meta("last_housekeeping", str(now))
-            if removed["dmarc"] or removed["tls"]:
-                log.info("housekeeping: %d DMARC and %d TLS reports older than %d days deleted",
-                         removed["dmarc"], removed["tls"], self.settings.retention_days)
+            try:
+                removed = self.db.housekeeping(self.settings.retention_days)
+                self.db.set_meta("last_housekeeping", str(now))
+                if removed["dmarc"] or removed["tls"]:
+                    log.info("housekeeping: %d DMARC and %d TLS reports older than %d days deleted",
+                             removed["dmarc"], removed["tls"], self.settings.retention_days)
+            except Exception:
+                log.exception("housekeeping failed")
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -169,3 +183,6 @@ class Service:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+        self.geo.close()

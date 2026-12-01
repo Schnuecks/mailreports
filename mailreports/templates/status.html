@@ -14,15 +14,17 @@
   <h2>{{ _("Postfach") }}</h2>
   {% if settings.imap_enabled %}
   <dl class="kv">
+    {% if is_admin %}
     <dt>{{ _("Server") }}</dt><dd>{{ settings.imap_host }}:{{ settings.imap_port }} ({{ settings.imap_security }})</dd>
     <dt>{{ _("Konto") }}</dt><dd>{{ settings.imap_user }}</dd>
     <dt>{{ _("Ordner") }}</dt><dd>{{ settings.imap_folder }}{% if settings.imap_readonly %} <span class="badge">{{ _("nur lesen") }}</span>{% elif settings.imap_move_to %} → {{ settings.imap_move_to }}{% endif %}</dd>
+    {% endif %}
     <dt>{{ _("Intervall") }}</dt><dd>{{ _("alle {n} Minuten", n=settings.fetch_interval // 60) }}</dd>
     <dt>{{ _("Letzter Abruf") }}</dt><dd>{{ fmt.datetime(last_fetch) }}{% if fetch_running %} <span class="badge">{{ _("läuft gerade") }}</span>{% endif %}</dd>
     <dt>{{ _("Letzter Erfolg") }}</dt><dd>{{ fmt.datetime(last_ok) }}</dd>
     <dt>{{ _("Ergebnis") }}</dt><dd>{{ _("{m} E-Mails, {d} neue DMARC-, {t} neue TLS-Berichte, {dup} doppelt, {e} Fehler", m=summary[0], d=summary[1], t=summary[2], dup=summary[3], e=summary[4]) }}</dd>
   </dl>
-  {% if fetch_error %}<div class="notice bad">{{ fetch_error }}</div>{% endif %}
+  {% if is_admin and fetch_error %}<div class="notice bad">{{ fetch_error }}</div>{% endif %}
   {% if is_admin %}<form method="post" action="/fetch"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" {% if fetch_running %}disabled{% endif %}>{{ _("Jetzt abrufen") }}</button></form>{% endif %}
   {% else %}
   <p>{{ _("Kein IMAP-Postfach eingerichtet (IMAP_HOST, IMAP_USER, IMAP_PASSWORD bzw. IMAP_PASSWORD_FILE).") }}</p>
@@ -34,14 +36,14 @@
   <dl class="kv">
     <dt>GeoIP</dt><dd>{% if geo.available %}{{ _("aktiv") }}{% if not geo.asn %} – {{ _("ohne AS-Daten (GeoLite2-ASN.mmdb fehlt)") }}{% endif %}{% else %}{{ _("aus") }}{% endif %}</dd>
     <dt>{{ _("Reverse DNS") }}</dt><dd>{{ _("aktiv") if settings.dns_lookups else _("aus") }}</dd>
-    <dt>{{ _("Bekannte Quellen") }}</dt><dd>{{ sources|length }}{% set in_app = sources|selectattr("id")|list|length %}{% if settings.sources_file or in_app %} <small{% if settings.sources_file %} title="{{ settings.sources_file }}"{% endif %}>({% if settings.sources_file %}{{ sources_name }}: {{ sources|length - in_app }}{% if in_app %}, {% endif %}{% endif %}{% if in_app %}{{ _("App") }}: {{ in_app }}{% endif %})</small>{% endif %}</dd>
+    <dt>{{ _("Bekannte Quellen") }}</dt><dd>{{ sources|length }}{% set in_app = sources|selectattr("id")|list|length %}{% if settings.sources_file or in_app %} <small{% if is_admin and settings.sources_file %} title="{{ settings.sources_file }}"{% endif %}>({% if settings.sources_file %}{{ sources_name }}: {{ sources|length - in_app }}{% if in_app %}, {% endif %}{% endif %}{% if in_app %}{{ _("App") }}: {{ in_app }}{% endif %})</small>{% endif %}</dd>
     <dt>{{ _("Benachrichtigungen") }}</dt><dd>{% set ch = [] %}{% if settings.pushover_enabled %}{% set _x = ch.append("Pushover") %}{% endif %}{% if settings.ntfy_url %}{% set _x = ch.append("ntfy") %}{% endif %}{% if settings.webhook_url %}{% set _x = ch.append("Webhook") %}{% endif %}{% if settings.email_enabled %}{% set _x = ch.append(_("E-Mail")) %}{% endif %}
       {% if ch %}{{ ch|join(", ") }} · {{ _("höchstens alle {h} Stunden pro Fund", h=settings.notify_cooldown_hours) }}{% else %}{{ _("aus") }}{% endif %}</dd>
     <dt>{{ _("Wochenübersicht") }}</dt><dd>{{ _("aktiv") if settings.digest == "weekly" and settings.notify_enabled else _("aus") }}</dd>
     <dt>{{ _("Aufbewahrung") }}</dt><dd>{% if settings.retention_days %}{{ _("{n} Tage", n=settings.retention_days) }}{% else %}{{ _("unbegrenzt") }}{% endif %}</dd>
     <dt>{{ _("Kennzahlen") }}</dt><dd><a href="/api/metrics">/api/metrics</a> · <a href="/metrics">/metrics</a>{% if settings.metrics_token %} · {{ _("Zugriff mit Token möglich") }}{% endif %}</dd>
   </dl>
-  {% if notify_error %}<div class="notice bad">{{ notify_error }}</div>{% endif %}
+  {% if is_admin and notify_error %}<div class="notice bad">{{ notify_error }}</div>{% endif %}
   {% if is_admin %}<p><a href="/settings">{{ _("Benachrichtigungen einrichten") }} →</a></p>{% endif %}
 </section>
 </div>
@@ -69,6 +71,7 @@
 {% endif %}
 </div>
 
+{% if is_admin %}
 <section class="card">
   <h2>{{ _("Zuletzt verarbeitete E-Mails") }}</h2>
   {% if mails %}
@@ -87,4 +90,5 @@
   </table></div>
   {% else %}<p class="muted">{{ _("Bisher wurden keine E-Mails verarbeitet.") }}</p>{% endif %}
 </section>
+{% endif %}
 {% endblock %}

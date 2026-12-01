@@ -81,13 +81,11 @@ def _store_challenge(conn: sqlite3.Connection, challenge: bytes, purpose: str, u
 
 
 def _take_challenge(conn: sqlite3.Connection, token: str, purpose: str) -> sqlite3.Row:
-    """Fetches the challenge and deletes it: every challenge is valid exactly once."""
-    row = conn.execute("SELECT * FROM webauthn_challenges WHERE token_hash = ? AND purpose = ?",
-                       (token_hash(token), purpose)).fetchone()
-    if row is None:
-        raise PasskeyError(EXPIRED)
-    conn.execute("DELETE FROM webauthn_challenges WHERE id = ?", (row["id"],))
-    if row["expires_at"] < now():
+    """Fetches the challenge and deletes it atomically: every challenge is valid exactly once."""
+    row = conn.execute(
+        "DELETE FROM webauthn_challenges WHERE token_hash = ? AND purpose = ? RETURNING *",
+        (token_hash(token), purpose)).fetchone()
+    if row is None or row["expires_at"] < now():
         raise PasskeyError(EXPIRED)
     return row
 
@@ -111,6 +109,8 @@ def register(conn: sqlite3.Connection, user: sqlite3.Row, token: str, credential
     row = _take_challenge(conn, token, "register")
     if row["user_id"] != user["id"]:
         raise PasskeyError(EXPIRED)
+    if len(for_user(conn, user["id"])) >= MAX_PER_USER:
+        raise PasskeyError(TOO_MANY)
     try:
         verified = verify_registration_response(credential=credential, expected_challenge=row["challenge"],
                                                 expected_rp_id=rp_id, expected_origin=origin)

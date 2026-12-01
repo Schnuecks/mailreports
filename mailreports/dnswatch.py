@@ -70,7 +70,11 @@ def check(db: Database, settings: Settings) -> list[Change]:
     mailbox = settings.imap_user if "@" in settings.imap_user else ""
     found: list[Change] = []
     for domain in domains:
-        sections = dnscheck.check_domain(domain, queries.selectors_of(db, domain), mailbox, refresh=True)
+        try:
+            sections = dnscheck.check_domain(domain, queries.selectors_of(db, domain), mailbox, refresh=True)
+        except Exception:
+            log.exception("DNS check of %s failed", domain)
+            continue
         if any(s.key == "error" for s in sections):
             log.info("DNS check of %s skipped: DNS not reachable", domain)
             continue

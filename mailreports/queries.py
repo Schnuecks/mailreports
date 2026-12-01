@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from .db import Database
 from .sources import Source, classify, classify_ip
 
 PAGE_SIZE = 50
+_SELECTOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}(?:\.[A-Za-z0-9_-]{1,63})*$")
 
 
 def since_ts(days: int) -> int:
@@ -21,7 +23,10 @@ def since_ts(days: int) -> int:
 
 
 def day_of(ts: int, tz: ZoneInfo) -> date:
-    return datetime.fromtimestamp(ts, tz).date()
+    try:
+        return datetime.fromtimestamp(ts, tz).date()
+    except (OverflowError, OSError, ValueError):
+        return datetime.fromtimestamp(0, tz).date()
 
 
 def day_range(days: int, tz: ZoneInfo) -> list[date]:
@@ -57,7 +62,8 @@ class DomainSummary:
         return self.passed / self.messages * 100 if self.messages else None
 
 
-def domain_summaries(db: Database, days: int, tz: ZoneInfo, only: list[str] | None = None) -> list[DomainSummary]:
+def domain_summaries(db: Database, days: int, tz: ZoneInfo, only: list[str] | None = None,
+                     include_daily: bool = True) -> list[DomainSummary]:
     since = since_ts(days)
     out: dict[str, DomainSummary] = {}
     with db.connect() as con:
@@ -74,7 +80,9 @@ def domain_summaries(db: Database, days: int, tz: ZoneInfo, only: list[str] | No
                           SUM(CASE WHEN r.disposition = 'reject' THEN r.count ELSE 0 END) AS rj
                    FROM dmarc_records r JOIN dmarc_reports p ON p.id = r.report_id
                    WHERE p.date_end >= ? GROUP BY p.id""", (since,)):
-            s = out[row["domain"]]
+            s = out.get(row["domain"])
+            if s is None:
+                continue
             s.messages += row["n"] or 0
             s.passed += row["ok"] or 0
             s.quarantined += row["q"] or 0
@@ -82,7 +90,8 @@ def domain_summaries(db: Database, days: int, tz: ZoneInfo, only: list[str] | No
         # latest published policy per domain (as seen by the reporters)
         for row in con.execute(
                 """SELECT domain, p, sp, adkim, aspf, pct FROM dmarc_reports d
-                   WHERE date_end = (SELECT MAX(date_end) FROM dmarc_reports WHERE domain = d.domain)"""):
+                   WHERE date_end = (SELECT MAX(date_end) FROM dmarc_reports WHERE domain = d.domain)
+                   ORDER BY received_at ASC, id ASC"""):
             if row["domain"] in out:
                 s = out[row["domain"]]
                 s.policy, s.sp, s.adkim, s.aspf, s.pct = row["p"], row["sp"], row["adkim"], row["aspf"], row["pct"]
@@ -92,8 +101,6 @@ def domain_summaries(db: Database, days: int, tz: ZoneInfo, only: list[str] | No
                    WHERE t.date_end >= ? GROUP BY p.policy_domain""", (since,)):
             s = out.setdefault(row["domain"], DomainSummary(row["domain"]))
             s.tls_success, s.tls_failure = row["ok"] or 0, row["bad"] or 0
-    for s in out.values():
-        s.daily = daily_series(db, s.domain, days, tz)
     result = list(out.values())
     if only:
         order = {d: i for i, d in enumerate(only)}
@@ -101,6 +108,9 @@ def domain_summaries(db: Database, days: int, tz: ZoneInfo, only: list[str] | No
         result.sort(key=lambda s: order[s.domain])
     else:
         result.sort(key=lambda s: (-s.messages, s.domain))
+    if include_daily:
+        for s in result:
+            s.daily = daily_series(db, s.domain, days, tz)
     return result
 
 
@@ -210,6 +220,16 @@ def list_reports(db: Database, days: int, domain: str = "", org: str = "", faile
         rows = con.execute(f"{base} ORDER BY p.date_begin DESC, p.id DESC LIMIT ? OFFSET ?",
                            [*args, PAGE_SIZE, (page - 1) * PAGE_SIZE]).fetchall()
     return rows, total
+
+
+def report_header(db: Database, report_id: int):
+    with db.connect() as con:
+        return con.execute("SELECT * FROM dmarc_reports WHERE id = ?", (report_id,)).fetchone()
+
+
+def tls_header(db: Database, report_id: int):
+    with db.connect() as con:
+        return con.execute("SELECT * FROM tls_reports WHERE id = ?", (report_id,)).fetchone()
 
 
 def report_detail(db: Database, report_id: int):
@@ -331,14 +351,19 @@ class Problem:
     last: int
 
 
-def problems(db: Database, days: int, limit: int = 8) -> list[Problem]:
+def problems(db: Database, days: int, only: list[str] | None = None, limit: int = 8) -> list[Problem]:
     """Failed records of the period, merged per domain, IP and outcome (newest first)."""
+    sql = """SELECT r.*, p.domain, p.org_name, p.date_begin, p.date_end, p.adkim, p.aspf, p.id AS rep_id
+             FROM dmarc_records r JOIN dmarc_reports p ON p.id = r.report_id
+             WHERE p.date_end >= ? AND r.dmarc_pass = 0"""
+    args: list = [since_ts(days)]
+    if only:
+        marks = ",".join("?" * len(only))
+        sql += f" AND p.domain IN ({marks})"
+        args.extend(only)
+    sql += " ORDER BY p.date_begin DESC"
     with db.connect() as con:
-        rows = con.execute(
-            """SELECT r.*, p.domain, p.org_name, p.date_begin, p.date_end, p.adkim, p.aspf, p.id AS rep_id
-               FROM dmarc_records r JOIN dmarc_reports p ON p.id = r.report_id
-               WHERE p.date_end >= ? AND r.dmarc_pass = 0 ORDER BY p.date_begin DESC""",
-            (since_ts(days),)).fetchall()
+        rows = con.execute(sql, args).fetchall()
     merged: dict[tuple, Problem] = {}
     for r in rows:
         key = (r["domain"], r["source_ip"], r["disposition"])
@@ -351,6 +376,7 @@ def problems(db: Database, days: int, limit: int = 8) -> list[Problem]:
             p.record["count"] += r["count"]
             p.reporters.add(r["org_name"])
             p.first = min(p.first, r["date_begin"])
+            p.last = max(p.last, r["date_end"])
     return list(merged.values())[:limit]
 
 
@@ -379,26 +405,35 @@ def daily_of_ip(db: Database, ip: str, days: int, tz: ZoneInfo) -> list[tuple[da
     return [(d, ok, bad) for d, (ok, bad) in buckets.items()]
 
 
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def search(db: Database, q: str, limit: int = 50) -> dict:
     """IP addresses, host names, domains, reporting organisations, report IDs and DKIM selectors."""
     q = q.strip()
     if len(q) < 2:
         return {"ips": [], "reports": [], "tls": []}
-    like = f"%{q.replace('%', '').replace('_', '')}%"
+    esc = _like_escape(q)
+    like = f"%{esc}%"
+    sel_like = f'%"selector": "{esc}"%'
     with db.connect() as con:
         ips = con.execute(
             """SELECT r.source_ip AS ip, SUM(r.count) AS messages, MAX(p.date_end) AS last_seen, i.ptr
                FROM dmarc_records r JOIN dmarc_reports p ON p.id = r.report_id
                LEFT JOIN ip_info i ON i.ip = r.source_ip
-               WHERE r.source_ip LIKE ? OR i.ptr LIKE ? OR i.as_org LIKE ? OR r.dkim LIKE ? OR r.envelope_from LIKE ?
+               WHERE r.source_ip LIKE ? ESCAPE '\\' OR i.ptr LIKE ? ESCAPE '\\' OR i.as_org LIKE ? ESCAPE '\\'
+                  OR r.dkim LIKE ? ESCAPE '\\' OR r.envelope_from LIKE ? ESCAPE '\\'
                GROUP BY r.source_ip ORDER BY messages DESC LIMIT ?""",
-            (like, like, like, f'%"selector": "{q}"%', like, limit)).fetchall()
+            (like, like, like, sel_like, like, limit)).fetchall()
         reports = con.execute(
-            """SELECT * FROM dmarc_reports WHERE domain LIKE ? OR org_name LIKE ? OR report_id LIKE ?
+            """SELECT * FROM dmarc_reports
+               WHERE domain LIKE ? ESCAPE '\\' OR org_name LIKE ? ESCAPE '\\' OR report_id LIKE ? ESCAPE '\\'
                ORDER BY date_begin DESC LIMIT ?""", (like, like, like, limit)).fetchall()
         tls = con.execute(
             """SELECT DISTINCT t.* FROM tls_reports t LEFT JOIN tls_policies p ON p.report_id = t.id
-               WHERE t.org_name LIKE ? OR t.report_id LIKE ? OR p.policy_domain LIKE ?
+               WHERE t.org_name LIKE ? ESCAPE '\\' OR t.report_id LIKE ? ESCAPE '\\'
+                  OR p.policy_domain LIKE ? ESCAPE '\\'
                ORDER BY t.date_begin DESC LIMIT ?""", (like, like, like, limit)).fetchall()
     return {"ips": ips, "reports": reports, "tls": tls}
 
@@ -424,7 +459,7 @@ def export_records(db: Database, days: int, domain: str = "", org: str = "", fai
                 WHERE {' AND '.join(where)} ORDER BY p.date_begin, p.id""", args).fetchall()
 
 
-def selectors_of(db: Database, domain: str, days: int = 90) -> list[str]:
+def selectors_of(db: Database, domain: str, days: int = 90, limit: int = 30) -> list[str]:
     """DKIM selectors seen with a passing signature of this domain."""
     found: set[str] = set()
     with db.connect() as con:
@@ -432,28 +467,26 @@ def selectors_of(db: Database, domain: str, days: int = 90) -> list[str]:
                 """SELECT DISTINCT r.dkim FROM dmarc_records r JOIN dmarc_reports p ON p.id = r.report_id
                    WHERE p.domain = ? AND p.date_end >= ? AND r.dkim LIKE '%pass%'""", (domain, since_ts(days))):
             for sig in json.loads(row[0] or "[]"):
-                if sig.get("result") == "pass" and sig.get("domain") == domain and sig.get("selector"):
-                    found.add(sig["selector"])
-    return sorted(found)
+                sel = str(sig.get("selector") or "")
+                if sig.get("result") == "pass" and sig.get("domain") == domain and _SELECTOR_RE.match(sel):
+                    found.add(sel)
+    return sorted(found)[:limit]
 
 
 def metrics(db: Database, sources: list[Source], tz: ZoneInfo, domains: list[str] | None) -> dict:
     """Key figures for dashboards (7 and 30 days)."""
     out: dict = {"domains": {}}
     for days in (7, 30):
-        unknown: dict[str, int] = {}
-        for row in sources_for(db, sources, days):
-            if row.kind == "unknown":
-                for d in row.domains:
-                    unknown[d] = unknown.get(d, 0) + 1
-        for s in domain_summaries(db, days, tz, domains):
+        summaries = domain_summaries(db, days, tz, domains, include_daily=False)
+        for s in summaries:
+            unknown = sum(1 for row in sources_for(db, sources, days, domain=s.domain) if row.kind == "unknown")
             entry = out["domains"].setdefault(s.domain, {})
             entry[f"{days}d"] = {
                 "messages": s.messages, "passed": s.passed, "failed": s.failed,
                 "pass_rate": round(s.rate, 2) if s.rate is not None else None,
                 "quarantined": s.quarantined, "rejected": s.rejected, "reports": s.reports,
                 "tls_success": s.tls_success, "tls_failure": s.tls_failure,
-                "unknown_sources": unknown.get(s.domain, 0), "policy": s.policy or None,
+                "unknown_sources": unknown, "policy": s.policy or None,
             }
     totals = counts(db)
     out["reports"] = {"dmarc": totals["dmarc"], "tls": totals["tls"]}

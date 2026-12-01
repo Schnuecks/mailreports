@@ -33,7 +33,7 @@ def policy_advice(db: Database, sources: list[Source], domain: str, current: dic
         rows = con.execute(
             """SELECT r.*, p.date_begin, p.date_end FROM dmarc_records r JOIN dmarc_reports p ON p.id = r.report_id
                WHERE p.domain = ? AND p.date_end >= ?""", (domain, since_ts(DAYS))).fetchall()
-        info = {r["ip"]: r for r in con.execute("SELECT * FROM ip_info")} if rows else {}
+    info = db.ip_info(sorted({r["source_ip"] for r in rows})) if rows else {}
     days = {day_of((r["date_begin"] + r["date_end"]) // 2, tz) for r in rows}
     total = sum(r["count"] for r in rows)
     policy = (current.get("p") or "").lower()
@@ -78,7 +78,11 @@ def policy_advice(db: Database, sources: list[Source], domain: str, current: dic
     if policy == "reject":
         if pct != "100":
             return Advice("warn", N_("pct auf 100 erhöhen"),
-                          N_("p=reject gilt derzeit nur für {pct} % der E-Mails."), {"pct": pct}, points)
+                          N_("p=reject gilt derzeit nur für {pct} % der E-Mails."), {"pct": pct}, points,
+                          base.format(p="reject"))
+        if blockers:
+            return Advice("warn", N_("Strengste Richtlinie aktiv"),
+                          N_("p=reject ist veröffentlicht. Weiter beobachten, ob neue Quellen auftauchen."), {}, points)
         return Advice("ok", N_("Strengste Richtlinie aktiv"),
                       N_("p=reject ist veröffentlicht. Weiter beobachten, ob neue Quellen auftauchen."), {}, points)
     if blockers:

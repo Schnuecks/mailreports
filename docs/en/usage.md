@@ -126,6 +126,7 @@ python -m mailreports set-password NAME
 python -m mailreports reset-2fa NAME   # removes authenticator app, passkeys, recovery codes
 python -m mailreports list-users
 python -m mailreports setup-code
+python -m mailreports hash-password    # Argon2 hash for ADMIN_PASSWORD
 ```
 
 In Docker: `docker compose exec mailreports python -m mailreports check`.

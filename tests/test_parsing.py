@@ -4,7 +4,7 @@ from email.message import EmailMessage
 import pytest
 
 from mailreports import parsing
-from tests.conftest import DMARC_XML, TLS_JSON, gz, zipped
+from tests.conftest import DMARC_XML, REPORT_BEGIN, TLS_JSON, gz, zipped
 
 
 def test_dmarc_fields():
@@ -41,7 +41,7 @@ def test_dmarc_broken(data):
 def test_tls_fields():
     rep = parsing.parse_tls(TLS_JSON)
     assert rep.org_name == "Google Inc."
-    assert rep.date_begin == 1791849600
+    assert rep.date_begin == REPORT_BEGIN
     pol = rep.policies[0]
     assert pol.policy_type == "sts" and pol.success == 40 and pol.failure == 2
     assert pol.failures[0].result_type == "certificate-expired"

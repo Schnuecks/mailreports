@@ -3,7 +3,7 @@
 """User accounts: passwords, sessions, the first-run setup code, failed sign-in limits,
 the second sign-in step and recovery codes.
 
-Session tokens, setup and recovery codes are stored only as SHA-256 hashes.
+Session tokens, pending-login tokens and recovery codes are stored only as SHA-256 hashes.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ _DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(16))
 MIN_PASSWORD_LENGTH = 10
 USERNAME_MAX = 64
 SESSION_SECONDS = 30 * 86400
+MAX_SESSION_SECONDS = 90 * 86400
 PENDING_SECONDS = 300
 PENDING_MAX_ATTEMPTS = 5
 RECOVERY_CODES = 8
@@ -76,9 +77,11 @@ def authenticate(conn: sqlite3.Connection, username: str, password: str) -> sqli
         _hasher.verify(row["password_hash"], password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return None
+    if not row["enabled"]:
+        return None
     if _hasher.check_needs_rehash(row["password_hash"]):
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row["id"]))
-    return row if row["enabled"] else None
+    return row
 
 
 def create_user(conn: sqlite3.Connection, username: str, password: str, *, is_admin: bool = False,
@@ -149,15 +152,18 @@ def resolve_session(conn: sqlite3.Connection, token: str) -> sqlite3.Row | None:
     if not token:
         return None
     row = conn.execute(
-        "SELECT u.*, s.id AS s_id, s.csrf AS s_csrf, s.last_used_at AS s_last_used_at,"
-        " s.expires_at AS s_expires_at FROM sessions s JOIN users u ON u.id = s.user_id"
+        "SELECT u.*, s.id AS s_id, s.csrf AS s_csrf, s.created_at AS s_created_at,"
+        " s.last_used_at AS s_last_used_at, s.expires_at AS s_expires_at"
+        " FROM sessions s JOIN users u ON u.id = s.user_id"
         " WHERE s.token_hash = ?", (token_hash(token),)).fetchone()
     ts = now()
-    if row is None or row["s_expires_at"] < ts or not row["enabled"]:
+    if row is None or row["s_expires_at"] < ts or row["s_created_at"] + MAX_SESSION_SECONDS < ts or not row["enabled"]:
         return None
     if ts - row["s_last_used_at"] >= 60:   # at most one write per minute
-        conn.execute("UPDATE sessions SET last_used_at = ?, expires_at = ? WHERE id = ?",
-                     (ts, ts + SESSION_SECONDS, row["s_id"]))
+        new_exp = min(ts + SESSION_SECONDS, row["s_created_at"] + MAX_SESSION_SECONDS)
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("UPDATE sessions SET last_used_at = ?, expires_at = ? WHERE id = ?",
+                         (ts, new_exp, row["s_id"]))
     return row
 
 
@@ -175,10 +181,20 @@ def sessions_of(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
 class LoginLimiter:
     """Counts failed sign-ins per address and per username in memory (empty after a restart)."""
 
+    MAX_KEYS = 10_000
+
     def __init__(self, max_ip: int = 10, max_user: int = 5, window: int = 900):
         self.max_ip, self.max_user, self.window = max_ip, max_user, window
         self._lock = threading.Lock()
         self._fails: dict[str, deque[float]] = defaultdict(deque)
+
+    def _prune(self, ts: float) -> None:
+        cutoff = ts - self.window
+        stale = [k for k, q in self._fails.items() if not q or q[-1] < cutoff]
+        for k in stale:
+            del self._fails[k]
+        while len(self._fails) >= self.MAX_KEYS:
+            self._fails.pop(next(iter(self._fails)), None)
 
     def _count(self, key: str, ts: float) -> int:
         q = self._fails.get(key)
@@ -202,6 +218,8 @@ class LoginLimiter:
     def failure(self, ip: str, username: str = "") -> None:
         ts = time.monotonic()
         with self._lock:
+            if len(self._fails) >= self.MAX_KEYS:
+                self._prune(ts)
             self._fails[f"ip:{ip}"].append(ts)
             if username:
                 self._fails[f"user:{username.lower()}"].append(ts)
@@ -229,26 +247,36 @@ def known_login_ip(conn: sqlite3.Connection, username: str, ip: str) -> bool:
 
 def start_pending_login(conn: sqlite3.Connection, user_id: int) -> str:
     """Password was right, the second factor is missing: a short-lived secret for step two."""
+    ts = now()
     secret = secrets.token_urlsafe(32)
+    conn.execute("DELETE FROM pending_logins WHERE user_id = ? OR expires_at < ?", (user_id, ts))
     conn.execute("INSERT INTO pending_logins (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-                 (token_hash(secret), user_id, now() + PENDING_SECONDS))
+                 (token_hash(secret), user_id, ts + PENDING_SECONDS))
     return secret
 
 
 def resolve_pending_login(conn: sqlite3.Connection, secret: str, count_attempt: bool = True) -> sqlite3.Row | None:
     if not secret:
         return None
+    ts = now()
+    hashed = token_hash(secret)
+    if count_attempt:
+        cur = conn.execute(
+            "UPDATE pending_logins SET attempts = attempts + 1"
+            " WHERE token_hash = ? AND expires_at >= ? AND attempts < ?",
+            (hashed, ts, PENDING_MAX_ATTEMPTS))
+        if cur.rowcount != 1:
+            conn.execute("DELETE FROM pending_logins WHERE token_hash = ?", (hashed,))
+            return None
     row = conn.execute(
         "SELECT p.id AS p_id, p.attempts AS p_attempts, p.expires_at AS p_expires_at, u.*"
         " FROM pending_logins p JOIN users u ON u.id = p.user_id WHERE p.token_hash = ?",
-        (token_hash(secret),)).fetchone()
+        (hashed,)).fetchone()
     if row is None:
         return None
-    if row["p_expires_at"] < now() or row["p_attempts"] >= PENDING_MAX_ATTEMPTS:
+    if not count_attempt and (row["p_expires_at"] < ts or row["p_attempts"] >= PENDING_MAX_ATTEMPTS):
         conn.execute("DELETE FROM pending_logins WHERE id = ?", (row["p_id"],))
         return None
-    if count_attempt:
-        conn.execute("UPDATE pending_logins SET attempts = attempts + 1 WHERE id = ?", (row["p_id"],))
     return row if row["enabled"] else None
 
 

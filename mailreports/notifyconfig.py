@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from . import secretbox
 from .config import NOTIFY_VARS, WEEKDAYS, Settings
@@ -71,8 +72,8 @@ def _clean(name: str, value: str):
     value = value.strip()
     if name in INTS:
         low, high = INTS[name]
-        if name == "digest_weekday" and value in WEEKDAYS:
-            return WEEKDAYS.index(value)
+        if name == "digest_weekday" and value.lower() in WEEKDAYS:
+            return WEEKDAYS.index(value.lower())
         try:
             number = int(value)
         except ValueError:
@@ -86,17 +87,27 @@ def _clean(name: str, value: str):
             raise Invalid(N_("Ungültige Auswahl."), name)
         return value
     if name == "notify_email":
-        addresses = [a.strip() for a in value.replace(";", ",").replace("\n", ",").split(",") if a.strip()]
+        addresses = [a.strip() for a in value.replace(";", ",").replace("\r", ",").replace("\n", ",").split(",")
+                     if a.strip()]
         for a in addresses:
-            if "@" not in a or " " in a:
+            if "@" not in a or any(ch.isspace() or ord(ch) < 32 for ch in a):
                 raise Invalid(N_("{value} ist keine gültige E-Mail-Adresse."), name, value=a)
         return addresses
     if name in URLS and value:
-        if not value.startswith(("https://", "http://")) or " " in value:
+        parts = urlsplit(value)
+        bad_chars = any(ch.isspace() or ord(ch) < 32 for ch in value)
+        if bad_chars or parts.scheme not in ("https", "http") or not parts.netloc:
             raise Invalid(N_("Die Adresse muss mit https:// oder http:// beginnen."), name)
-        return value.rstrip("/") if name == "ntfy_url" else value
-    if name == "smtp_from" and value and "@" not in value:
-        raise Invalid(N_("{value} ist keine gültige E-Mail-Adresse."), name, value=value)
+        if name == "ntfy_url":
+            cleaned = value.rstrip("/")
+            topic = urlsplit(cleaned).path.strip("/")
+            if not topic or "/" in topic:
+                raise Invalid(N_("Die Adresse muss mit https:// oder http:// beginnen."), name)
+            return cleaned
+        return value
+    if name == "smtp_from" and value:
+        if "@" not in value or any(ord(ch) < 32 for ch in value) or value.startswith("@") or value.endswith("@"):
+            raise Invalid(N_("{value} ist keine gültige E-Mail-Adresse."), name, value=value)
     return value
 
 
