@@ -187,7 +187,7 @@ def fetch(db: Database, settings: Settings) -> FetchResult:
     return result
 
 
-_SECRET = re.compile(r'(LOGIN\s+(?:"(?:\\.|[^"])*"|\S+)\s+)(?:"(?:\\.|[^"])*"|\S+)', re.I)
+_SECRET = re.compile(r'(LOGIN\s+(?:"(?:\\.|[^"\\])*"|\S+)\s+)(?:"(?:\\.|[^"\\])*"|\S+)', re.I)
 
 
 def describe_error(text: str) -> str:

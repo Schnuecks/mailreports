@@ -15,6 +15,7 @@ from mailreports import (
     advice,
     dnscheck,
     enrich,
+    fetch,
     notify,
     notifyconfig,
     oidc,
@@ -139,6 +140,15 @@ def test_notify_blocks_redirects_and_invalid_ntfy_url(tmp_path):
     svc = Service(make_settings(tmp_path))
     with pytest.raises(notifyconfig.Invalid):
         notifyconfig.save(svc.db, svc.settings, {"ntfy_url": "https://ntfy.sh"}, set())
+
+
+def test_fetch_describe_error_masks_quoted_passwords():
+    err = 'IMAP: LOGIN "my user" "my \\"secret\\" pass" failed'
+    masked = fetch.describe_error(err)
+    assert "secret" not in masked and "pass" not in masked and "***" in masked
+    # Unclosed quote with many escapes must finish linearly without backtracking
+    pathological = 'LOGIN "a" "' + "\\!" * 2000
+    assert fetch.describe_error(pathological).startswith('LOGIN "a" ')
 
 
 # ---------------------------------------------------------------- auth, cookies & OIDC
