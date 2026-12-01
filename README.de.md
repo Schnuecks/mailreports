@@ -54,7 +54,7 @@ haben – statt XML und Fehlercodes.
   automatisch gelöscht
 - **Benutzerkonten** mit den Rollen Administration und Lesezugriff, **Zwei-Faktor-Anmeldung**
   mit Authenticator-App und Wiederherstellungscodes, **Passkeys und Sicherheitsschlüssel**,
-  **Single Sign-on** über einen OpenID-Connect-Anbieter (z. B. Authelia) und ein
+  **Single Sign-on** über einen OpenID-Connect-Anbieter und ein
   Anmeldeprotokoll – oder Anmeldung über deinen Reverse-Proxy mit Forward-Auth-Headern wie
   `Remote-User`
 - **Geheimnisse aus Dateien** (`IMAP_PASSWORD_FILE`, `PUSHOVER_TOKEN_FILE`, …) für Docker-Secrets
@@ -99,7 +99,7 @@ setzen, dann werden Berichte für andere Domains nicht gespeichert.
   Anmeldung, GeoIP, alte Berichte importieren, Aktualisieren
 - [Einstellungen](docs/de/configuration.md): alle Einstellungen und die Datei mit bekannten Absendern
 - [Bedienung](docs/de/usage.md): was die Seiten zeigen, wie Absender eingeordnet werden, Kommandozeile
-- [Entwicklung](docs/de/development.md): lokal starten, Tests, Übersetzungen, Screenshots
+- [Entwicklung](docs/de/development.md): lokal starten, Tests, Übersetzungen
 
 Was sich in welcher Version geändert hat, steht im [CHANGELOG](CHANGELOG.md).
 

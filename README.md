@@ -51,7 +51,7 @@ XML and result codes.
 - **Retention:** reports older than a set number of days are deleted automatically
 - **User accounts** with administrator and read-only roles, **two-factor sign-in** with an
   authenticator app and recovery codes, **passkeys and security keys**, **single sign-on**
-  through an OpenID Connect provider (e.g. Authelia) and a sign-in log – or sign-in through
+  through an OpenID Connect provider and a sign-in log – or sign-in through
   your reverse proxy with forward auth headers such as `Remote-User`
 - **Secrets from files** (`IMAP_PASSWORD_FILE`, `PUSHOVER_TOKEN_FILE`, …) for Docker secrets
 - **Upload and import** of older report files, **help pages** on SPF, DKIM, DMARC, alignment
@@ -95,7 +95,7 @@ for other domains are not stored.
   GeoIP, importing old reports, updating
 - [Configuration](docs/en/configuration.md): all settings and the file with known senders
 - [Usage](docs/en/usage.md): what the pages show, how senders are classified, command line
-- [Development](docs/en/development.md): running locally, tests, translations, screenshots
+- [Development](docs/en/development.md): running locally, tests, translations
 
 What changed in each version is listed in the [CHANGELOG](CHANGELOG.md).
 

@@ -200,6 +200,9 @@ def load() -> Settings:
     security = env("IMAP_SECURITY", "ssl").lower()
     if security not in ("ssl", "starttls", "none"):
         raise SystemExit("IMAP_SECURITY must be ssl, starttls or none")
+    smtp_security = (env("SMTP_SECURITY", "starttls") or "starttls").lower()
+    if smtp_security not in ("starttls", "ssl", "none"):
+        raise SystemExit("SMTP_SECURITY must be starttls, ssl or none")
     return Settings(
         data_dir=Path(env("DATA_DIR", "/data")),
         imap_host=env("IMAP_HOST"),
@@ -224,8 +227,8 @@ def load() -> Settings:
         ntfy_token=env("NTFY_TOKEN"),
         webhook_url=env("WEBHOOK_URL"),
         smtp_host=env("SMTP_HOST"),
-        smtp_port=env_int("SMTP_PORT", 465 if env("SMTP_SECURITY").lower() == "ssl" else 587),
-        smtp_security=(env("SMTP_SECURITY", "starttls") or "starttls").lower(),
+        smtp_port=env_int("SMTP_PORT", 465 if smtp_security == "ssl" else 587),
+        smtp_security=smtp_security,
         smtp_user=env("SMTP_USER"),
         smtp_password=env("SMTP_PASSWORD"),
         smtp_from=env("SMTP_FROM"),
@@ -258,7 +261,7 @@ def load() -> Settings:
         logo_url=env("LOGO_URL"),
         theme=_theme(env("THEME", "neutral")),
         default_language=env("DEFAULT_LANGUAGE").lower(),
-        domains=[d.lower() for d in env_list("DOMAINS")],
+        domains=[d.lower().rstrip(".") for d in env_list("DOMAINS")],
         source_url=env("SOURCE_URL", "https://github.com/Schnuecks/mailreports"),
         timezone=env("TZ", "UTC") or "UTC",
         background_tasks=env_bool("BACKGROUND_TASKS", True),

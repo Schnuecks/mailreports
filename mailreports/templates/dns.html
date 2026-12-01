@@ -5,8 +5,8 @@
 <div class="page-head">
   <h1>{{ _("DNS-Prüfung") }} <small>· {{ domain }}</small></h1>
   <div class="actions-row">
-    <a class="btn ghost" href="/domain/{{ domain }}">← {{ domain }}</a>
-    <a class="btn ghost" href="/domain/{{ domain }}/dns?refresh=1">{{ _("Neu prüfen") }}</a>
+    <a class="btn ghost" href="/domain/{{ domain|urlencode }}">← {{ domain }}</a>
+    {% if is_admin %}<a class="btn ghost" href="/domain/{{ domain|urlencode }}/dns?refresh=1">{{ _("Neu prüfen") }}</a>{% endif %}
   </div>
 </div>
 <p class="lead muted">{{ _("Aktuell veröffentlichte DNS-Einträge, abgefragt beim Laden der Seite (zwischengespeichert für 10 Minuten).") }}

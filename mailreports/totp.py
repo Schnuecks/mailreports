@@ -7,6 +7,7 @@ Six digits, 30 seconds, SHA-1: understood by every common authenticator app.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import io
@@ -42,9 +43,12 @@ def matching_step(secret: str, code: str, at: float | None = None) -> int | None
     if not secret or len(code) != DIGITS or not code.isdigit():
         return None
     current = int((time.time() if at is None else at) // STEP)
-    for step in range(current - WINDOW, current + WINDOW + 1):
-        if hmac.compare_digest(_code(secret, step), code):
-            return step
+    try:
+        for step in range(current - WINDOW, current + WINDOW + 1):
+            if hmac.compare_digest(_code(secret, step), code):
+                return step
+    except (binascii.Error, ValueError):
+        return None
     return None
 
 

@@ -141,6 +141,7 @@ dashboard widgets. `/metrics` returns the same in the Prometheus text format.
 | `GEOIP_CITY_DB`, `GEOIP_COUNTRY_DB`, `GEOIP_ASN_DB` | – | Paths to single files instead |
 | `SOURCES_FILE` | `/config/sources.toml` | Known senders, see below |
 | `DATA_DIR` | `/data` | Database `mailreports.sqlite3` |
+| `BACKGROUND_TASKS` | `true` | `false`: disable the background fetch loop, daily DNS watch and housekeeping |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` |
 
 IP data is cached and refreshed after 30 days.

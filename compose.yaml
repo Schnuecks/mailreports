@@ -1,5 +1,6 @@
-# Example setup. Copy .env.example to .env and adjust it, put the IMAP password into
-# ./secrets/imap_password.txt and start with: docker compose up -d
+# Example setup. Copy .env.example to .env and sources.example.toml to sources.toml,
+# create ./data (chown 10001 data) and ./secrets/imap_password.txt, then start with:
+# docker compose up -d
 # The setup code for the first account is in the log: docker compose logs mailreports
 services:
   mailreports:

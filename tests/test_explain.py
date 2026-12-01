@@ -27,6 +27,10 @@ def setup_function():
     i18n.set_language("de")
 
 
+def teardown_function():
+    i18n.set_language("de")
+
+
 def test_own_server_passes(tmp_path):
     path = tmp_path / "s.toml"
     path.write_text('[[source]]\nname = "Eigener Server"\nkind = "own"\nips = ["192.0.2.0/24"]\n', encoding="utf-8")

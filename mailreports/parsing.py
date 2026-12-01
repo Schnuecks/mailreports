@@ -14,6 +14,8 @@ import gzip
 import io
 import ipaddress
 import json
+import re
+import time
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -22,9 +24,18 @@ from email.message import EmailMessage
 
 from defusedxml import ElementTree
 
-MAX_UNPACKED = 50 * 1024 * 1024    # unpacked bytes per mail (or uploaded file), against zip/gzip bombs
+MAX_UNPACKED = 20 * 1024 * 1024    # unpacked bytes per mail (or uploaded file), against zip/gzip bombs
 MAX_NESTING = 3
 MAX_MEMBERS = 20                    # files per zip archive; real reports have one
+MAX_RECORDS = 50_000                # records per DMARC report
+MAX_POLICIES = 1_000                # policies per TLS report
+MAX_FAILURES = 10_000               # failure details per TLS policy
+_MAX_COUNT = 2_147_483_647
+_MIN_TS = 946_684_800               # 2000-01-01T00:00:00Z
+_MAX_FUTURE = 7 * 86400
+_DOMAIN = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
 
 
 class ReportError(ValueError):
@@ -132,7 +143,10 @@ def _unzip(data: bytes, budget: Budget) -> list[Payload]:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise ReportError(f"broken zip archive: {exc}") from exc
-    members = [info for info in archive.infolist() if not info.is_dir()]
+    infolist = archive.infolist()
+    if len(infolist) > MAX_MEMBERS * 2:
+        raise ReportError(f"zip archive with {len(infolist)} entries")
+    members = [info for info in infolist if not info.is_dir()]
     if len(members) > MAX_MEMBERS:
         raise ReportError(f"zip archive with {len(members)} files")
     if sum(info.file_size for info in members) > budget.remaining:
@@ -163,6 +177,8 @@ def unpack(payload: Payload, depth: int = 0, budget: Budget | None = None) -> li
     if data[:2] == b"\x1f\x8b":
         name = payload.name[:-3] if payload.name.lower().endswith(".gz") else payload.name
         return unpack(Payload(name, _gunzip(data, budget)), depth + 1, budget)
+    if depth == 0:
+        budget.take(len(data))
     return [payload]
 
 
@@ -229,11 +245,52 @@ def _int(value: str, default: int = 0) -> int:
         return default
 
 
+def _count(value, minimum: int = 0, default: int | None = None) -> int:
+    if isinstance(value, bool):
+        raise ReportError("invalid count")
+    if isinstance(value, int):
+        n = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise ReportError("invalid count")
+        n = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            if default is not None:
+                return default
+            raise ReportError("missing count")
+        try:
+            n = int(text)
+        except ValueError:
+            raise ReportError(f"invalid count: {text[:40]}") from None
+    elif value is None and default is not None:
+        return default
+    else:
+        raise ReportError("invalid count")
+    if n < minimum or n > _MAX_COUNT:
+        raise ReportError(f"count out of range: {n}")
+    return n
+
+
+def _check_range(begin: int, end: int) -> None:
+    limit = int(time.time()) + _MAX_FUTURE
+    if begin < _MIN_TS or end < _MIN_TS or begin > end or end > limit:
+        raise ReportError("invalid date range")
+
+
+def _valid_domain(domain: str) -> bool:
+    return bool(_DOMAIN.match(domain))
+
+
 def _ip(value: str) -> str:
+    text = (value or "").strip()
+    if not text or "\x00" in text:
+        return ""
     try:
-        return str(ipaddress.ip_address(value.strip()))
+        return str(ipaddress.ip_address(text))
     except ValueError:
-        return value.strip()
+        return ""
 
 
 def parse_dmarc(data: bytes) -> DmarcReport:
@@ -253,16 +310,27 @@ def parse_dmarc(data: bytes) -> DmarcReport:
     domain = _text(pub, "domain").lower().rstrip(".")
     if not report_id or not domain:
         raise ReportError("DMARC report without report_id or domain")
-    policy = {key: _text(pub, key) for key in ("adkim", "aspf", "p", "sp", "pct", "fo", "np")}
+    if not _valid_domain(domain):
+        raise ReportError(f"invalid DMARC domain: {domain[:80]}")
+    date_begin = _int(_text(meta, "date_range/begin"))
+    date_end = _int(_text(meta, "date_range/end"))
+    _check_range(date_begin, date_end)
+    policy = {key: _text(pub, key).lower() for key in ("adkim", "aspf", "p", "sp", "pct", "fo", "np")}
+    rec_nodes = root.findall("record")
+    if len(rec_nodes) > MAX_RECORDS:
+        raise ReportError(f"DMARC report with {len(rec_nodes)} records")
     records = []
-    for rec in root.findall("record"):
+    for rec in rec_nodes:
         row = rec.find("row")
         ev = row.find("policy_evaluated") if row is not None else None
         ids = rec.find("identifiers")
         auth = rec.find("auth_results")
+        source_ip = _ip(_text(row, "source_ip"))
+        if not source_ip:
+            raise ReportError("DMARC record with invalid source_ip")
         records.append(DmarcRecord(
-            source_ip=_ip(_text(row, "source_ip")),
-            count=_int(_text(row, "count"), 1),
+            source_ip=source_ip,
+            count=_count(_text(row, "count"), minimum=1, default=1),
             disposition=_text(ev, "disposition", "none").lower(),
             dkim_eval=_text(ev, "dkim").lower(),
             spf_eval=_text(ev, "spf").lower(),
@@ -271,7 +339,7 @@ def parse_dmarc(data: bytes) -> DmarcReport:
             envelope_to=_text(ids, "envelope_to").lower(),
             reasons=[{"type": _text(r, "type"), "comment": _text(r, "comment")}
                      for r in (ev.findall("reason") if ev is not None else [])],
-            dkim=[{"domain": _text(d, "domain").lower(), "selector": _text(d, "selector"),
+            dkim=[{"domain": _text(d, "domain").lower(), "selector": _text(d, "selector")[:63],
                    "result": _text(d, "result").lower(), "human_result": _text(d, "human_result")}
                   for d in (auth.findall("dkim") if auth is not None else [])],
             spf=[{"domain": _text(s, "domain").lower(), "scope": _text(s, "scope"),
@@ -282,8 +350,8 @@ def parse_dmarc(data: bytes) -> DmarcReport:
         org_name=org or "?",
         org_email=_text(meta, "email"),
         report_id=report_id,
-        date_begin=_int(_text(meta, "date_range/begin")),
-        date_end=_int(_text(meta, "date_range/end")),
+        date_begin=date_begin,
+        date_end=date_end,
         domain=domain,
         policy=policy,
         records=records,
@@ -314,27 +382,43 @@ def _list(value) -> list:
 def parse_tls(data: bytes) -> TlsReport:
     try:
         doc = json.loads(data.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ReportError(f"invalid JSON: {exc}") from exc
     if not isinstance(doc, dict) or "policies" not in doc:
         raise ReportError("not an SMTP TLS report (no policies)")
     report_id = str(doc.get("report-id") or "").strip()
     if not report_id:
         raise ReportError("TLS report without report-id")
-    rng = doc.get("date-range") or {}
+    rng = doc.get("date-range")
+    if not isinstance(rng, dict):
+        raise ReportError("TLS report without valid date-range")
+    date_begin = _timestamp(rng.get("start-datetime"))
+    date_end = _timestamp(rng.get("end-datetime"))
+    _check_range(date_begin, date_end)
+    raw_policies = _list(doc.get("policies"))
+    if len(raw_policies) > MAX_POLICIES:
+        raise ReportError(f"TLS report with {len(raw_policies)} policies")
     policies = []
-    for item in _list(doc.get("policies")):
+    for item in raw_policies:
         if not isinstance(item, dict):
             continue
-        pol = item.get("policy") or {}
-        summary = item.get("summary") or {}
+        pol = item.get("policy")
+        summary = item.get("summary")
+        if not isinstance(pol, dict) or not isinstance(summary, dict):
+            raise ReportError("TLS report with invalid policy or summary")
+        policy_domain = str(pol.get("policy-domain") or "").rstrip(".").lower()
+        if not _valid_domain(policy_domain):
+            raise ReportError(f"invalid TLS policy-domain: {policy_domain[:80]}")
+        raw_failures = _list(item.get("failure-details"))
+        if len(raw_failures) > MAX_FAILURES:
+            raise ReportError(f"TLS policy with {len(raw_failures)} failure details")
         failures = []
-        for f in _list(item.get("failure-details")):
+        for f in raw_failures:
             if not isinstance(f, dict):
                 continue
             failures.append(TlsFailure(
                 result_type=str(f.get("result-type") or "unknown").lower(),
-                failed_session_count=_int(str(f.get("failed-session-count", 0))),
+                failed_session_count=_count(f.get("failed-session-count", 0), minimum=0, default=0),
                 sending_mta_ip=_ip(str(f.get("sending-mta-ip") or "")),
                 receiving_mx_hostname=str(f.get("receiving-mx-hostname") or "").rstrip(".").lower(),
                 receiving_mx_helo=str(f.get("receiving-mx-helo") or ""),
@@ -344,19 +428,19 @@ def parse_tls(data: bytes) -> TlsReport:
             ))
         policies.append(TlsPolicy(
             policy_type=str(pol.get("policy-type") or "").lower(),
-            policy_domain=str(pol.get("policy-domain") or "").rstrip(".").lower(),
+            policy_domain=policy_domain,
             policy_strings=[str(s) for s in _list(pol.get("policy-string"))],
             mx_hosts=[str(m).rstrip(".").lower() for m in _list(pol.get("mx-host"))],
-            success=_int(str(summary.get("total-successful-session-count", 0))),
-            failure=_int(str(summary.get("total-failure-session-count", 0))),
+            success=_count(summary.get("total-successful-session-count", 0), minimum=0, default=0),
+            failure=_count(summary.get("total-failure-session-count", 0), minimum=0, default=0),
             failures=failures,
         ))
     contact = doc.get("contact-info") or ""
     return TlsReport(
         org_name=str(doc.get("organization-name") or "?").strip(),
         report_id=report_id,
-        date_begin=_timestamp(rng.get("start-datetime")),
-        date_end=_timestamp(rng.get("end-datetime")),
+        date_begin=date_begin,
+        date_end=date_end,
         contact=str(contact),
         policies=policies,
     )

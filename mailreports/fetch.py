@@ -34,7 +34,7 @@ KW_DONE = "$MailreportsDone"
 KW_ERROR = "$MailreportsError"
 BATCH = 200          # mails per run; the rest follows on the next run
 MAX_MAIL = 25 * 1024 * 1024   # larger mails are skipped (real reports are a few KB)
-_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
+_SIZE = re.compile(rb"RFC822\.SIZE (\d+)", re.I)
 
 
 @dataclass
@@ -45,7 +45,8 @@ class FetchResult:
 
 
 def _quote(folder: str) -> str:
-    return '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    clean = folder.replace("\r", "").replace("\n", "")
+    return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def connect(settings: Settings) -> imaplib.IMAP4:
@@ -54,9 +55,16 @@ def connect(settings: Settings) -> imaplib.IMAP4:
         conn = imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port, ssl_context=ctx, timeout=60)
     else:
         conn = imaplib.IMAP4(settings.imap_host, settings.imap_port, timeout=60)
+    try:
         if settings.imap_security == "starttls":
             conn.starttls(ssl_context=ctx)
-    conn.login(settings.imap_user, settings.imap_password)
+        conn.login(settings.imap_user, settings.imap_password)
+    except Exception:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+        raise
     return conn
 
 
@@ -134,7 +142,7 @@ def fetch(db: Database, settings: Settings) -> FetchResult:
             seen = db.seen_uids(settings.imap_folder, uidvalidity)
             uids = [u for u in uids if int(u) not in seen]
         for uid in uids[:BATCH]:
-            # claim the mail first, so that a mail which kills the process is not retried forever
+            # claim the mail before downloading, so a mail that crashes the process is not retried forever
             if readonly:
                 db.mark_uid_seen(settings.imap_folder, uidvalidity, int(uid))
             else:
@@ -149,12 +157,19 @@ def fetch(db: Database, settings: Settings) -> FetchResult:
                 raw = next((p[1] for p in parts or [] if isinstance(p, tuple) and len(p) > 1), None)
                 if typ != "OK" or raw is None:
                     log.warning("mail UID %s could not be fetched", uid)
+                    if not readonly:
+                        conn.uid("STORE", uid, "-FLAGS.SILENT", f"({KW_ERROR})")
                     continue
-                try:
-                    out = ingest_mail(db, raw, settings.domains)
-                except Exception as exc:  # one bad mail must not stop the run
-                    log.exception("mail UID %s could not be processed", uid)
-                    out = Outcome(errors=[f"processing failed: {exc.__class__.__name__}"])
+                if len(raw) > MAX_MAIL:
+                    log.warning("mail UID %s skipped: %d bytes", uid, len(raw))
+                    db.log_mail("", "", "", "error", f"mail too large ({len(raw) // 1024 // 1024} MB)")
+                    out = Outcome(errors=["mail too large"])
+                else:
+                    try:
+                        out = ingest_mail(db, raw, settings.domains)
+                    except Exception as exc:  # one bad mail must not stop the run
+                        log.exception("mail UID %s could not be processed", uid)
+                        out = Outcome(errors=[f"processing failed: {exc.__class__.__name__}"])
             result.mails += 1
             result.outcome.merge(out)
             if not readonly:
@@ -172,7 +187,7 @@ def fetch(db: Database, settings: Settings) -> FetchResult:
     return result
 
 
-_SECRET = re.compile(r"(LOGIN\s+\S+\s+)\S+", re.I)
+_SECRET = re.compile(r'(LOGIN\s+(?:"(?:\\.|[^"])*"|\S+)\s+)(?:"(?:\\.|[^"])*"|\S+)', re.I)
 
 
 def describe_error(text: str) -> str:

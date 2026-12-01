@@ -28,6 +28,23 @@ from .sources import Source, classify
 log = logging.getLogger(__name__)
 
 PUSHOVER_URL = "https://api.pushover.net/1/messages.json"
+_STD_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise RuntimeError(f"HTTP redirect {code} not allowed")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _open(req: urllib.request.Request, timeout: int = 20):
+    if urllib.request.urlopen is not _STD_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _OPENER.open(req, timeout=timeout)
 
 
 @dataclass
@@ -89,15 +106,19 @@ def send_pushover(settings: Settings, title: str, message: str, priority: int = 
         fields["url"] = settings.base_url + "/"
         fields["url_title"] = _("Berichte öffnen")
     req = urllib.request.Request(PUSHOVER_URL, data=urllib.parse.urlencode(fields).encode(), method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        body = json.loads(resp.read() or b"{}")
+    with _open(req, timeout=20) as resp:
+        body = json.loads(resp.read(65536) or b"{}")
     if body.get("status") != 1:
         raise RuntimeError(f"Pushover: {body.get('errors') or body}")
 
 
 def send_ntfy(settings: Settings, title: str, message: str) -> None:
     """NTFY_URL is the topic address, e.g. https://ntfy.sh/my-topic (published as JSON to the server)."""
-    server, _sep, topic = settings.ntfy_url.rpartition("/")
+    parts = urllib.parse.urlsplit(settings.ntfy_url)
+    topic = parts.path.strip("/")
+    if not parts.scheme or not parts.netloc or not topic or "/" in topic:
+        raise ValueError("NTFY_URL must include a topic path, e.g. https://ntfy.sh/my-topic")
+    server = f"{parts.scheme}://{parts.netloc}"
     body = {"topic": topic, "title": title[:250], "message": message[:4000], "tags": ["email"]}
     if settings.base_url:
         body["click"] = settings.base_url + "/"
@@ -105,7 +126,7 @@ def send_ntfy(settings: Settings, title: str, message: str) -> None:
     if settings.ntfy_token:
         headers["Authorization"] = f"Bearer {settings.ntfy_token}"
     req = urllib.request.Request(server, data=json.dumps(body).encode(), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=20):  # noqa: S310 - address from the configuration
+    with _open(req, timeout=20):  # noqa: S310 - address from the configuration
         pass
 
 
@@ -115,7 +136,7 @@ def send_webhook(settings: Settings, title: str, message: str, data: dict | None
     req = urllib.request.Request(settings.webhook_url, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "User-Agent": "mailreports"},
                                  method="POST")
-    with urllib.request.urlopen(req, timeout=20):  # noqa: S310 - address from the configuration
+    with _open(req, timeout=20):  # noqa: S310 - address from the configuration
         pass
 
 
@@ -125,7 +146,8 @@ def send_email(settings: Settings, title: str, message: str) -> None:
     msg["From"] = settings.smtp_from
     msg["To"] = ", ".join(settings.notify_email)
     msg["Date"] = email.utils.formatdate(localtime=True)
-    msg["Message-ID"] = email.utils.make_msgid(domain=settings.smtp_from.rpartition("@")[2] or None)
+    from_addr = email.utils.parseaddr(settings.smtp_from)[1]
+    msg["Message-ID"] = email.utils.make_msgid(domain=from_addr.rpartition("@")[2] or None)
     text = message + (f"\n\n{settings.base_url}/" if settings.base_url else "")
     msg.set_content(text)
     ctx = ssl.create_default_context()
@@ -133,16 +155,16 @@ def send_email(settings: Settings, title: str, message: str) -> None:
         server = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, context=ctx, timeout=30)
     else:
         server = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=30)
+    try:
         if settings.smtp_security == "starttls":
             server.starttls(context=ctx)
-    try:
         if settings.smtp_user:
             server.login(settings.smtp_user, settings.smtp_password)
         server.send_message(msg)
     finally:
         try:
             server.quit()
-        except smtplib.SMTPException:
+        except (smtplib.SMTPException, OSError):
             pass
 
 

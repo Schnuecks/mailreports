@@ -11,7 +11,7 @@ from mailreports.ingest import ingest_payload
 from mailreports.main import create_app
 from mailreports.parsing import Payload
 from mailreports.service import Service
-from tests.conftest import DMARC_XML, TLS_JSON, make_settings
+from tests.conftest import DMARC_XML, REPORT_BEGIN, REPORT_END, TLS_JSON, make_settings
 
 DE = {"accept-language": "de"}
 
@@ -135,7 +135,7 @@ def _days_of_reports(service, days: int, unknown_pass: bool = False):
         begin = now - (d + 1) * 86400
         period = f"<begin>{begin}</begin><end>{begin + 86399}</end>".encode()
         xml = DMARC_XML.replace(b"1234567890", f"r{d}".encode()).replace(
-            b"<begin>1791849600</begin><end>1791935999</end>", period)
+            f"<begin>{REPORT_BEGIN}</begin><end>{REPORT_END}</end>".encode(), period)
         xml = xml.replace(b"<p>quarantine</p>", b"<p>none</p>")
         if unknown_pass:
             # an unlisted service: SPF passes for the domain, no DKIM

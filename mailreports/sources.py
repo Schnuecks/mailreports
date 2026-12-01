@@ -67,13 +67,19 @@ class Source:
                     return True
         return bool(asn and asn in self.asn)
 
-    def matches_dkim(self, dkim: list[dict]) -> bool:
+    def matches_dkim(self, dkim: list[dict], header_from: str = "") -> bool:
         if not self.dkim_selectors:
             return False
+        wanted = {s.lower() for s in self.dkim_selectors}
+        hf = header_from.lower().rstrip(".")
         for sig in dkim:
-            if sig.get("result") != "pass" or sig.get("selector") not in self.dkim_selectors:
+            if sig.get("result") != "pass" or str(sig.get("selector", "")).lower() not in wanted:
                 continue
-            if not self.dkim_domains or sig.get("domain") in self.dkim_domains:
+            dom = str(sig.get("domain", "")).lower().rstrip(".")
+            if self.dkim_domains:
+                if dom in self.dkim_domains:
+                    return True
+            elif not hf or dom == hf or dom.endswith("." + hf) or hf.endswith("." + dom):
                 return True
         return False
 
@@ -94,6 +100,7 @@ def load_sources(path: str) -> list[Source]:
             raise SystemExit(f"SOURCES_FILE {path}: entry {item['name']!r} has unknown kind {kind!r}")
         try:
             nets = [ipaddress.ip_network(str(v), strict=False) for v in item.get("ips", [])]
+            asns = [int(a) for a in item.get("asn", [])]
         except ValueError as exc:
             raise SystemExit(f"SOURCES_FILE {path}: entry {item['name']!r}: {exc}") from exc
         out.append(Source(
@@ -101,9 +108,9 @@ def load_sources(path: str) -> list[Source]:
             kind=kind,
             ips=nets,
             ptr=[str(p).lower().rstrip(".") for p in item.get("ptr", [])],
-            asn=[int(a) for a in item.get("asn", [])],
+            asn=asns,
             dkim_selectors=[str(s) for s in item.get("dkim_selectors", [])],
-            dkim_domains=[str(d).lower() for d in item.get("dkim_domains", [])],
+            dkim_domains=[str(d).lower().rstrip(".") for d in item.get("dkim_domains", [])],
             note=str(item.get("note", "")),
         ))
     log.info("%d known sources loaded from %s", len(out), path)
@@ -225,17 +232,22 @@ def _loads(value) -> list:
         return []
 
 
+def _confirmed_ptr(info) -> str | None:
+    return info["ptr"] if info and info["ptr"] and info["ptr_confirmed"] else None
+
+
 def classify(sources: list[Source], record, info) -> Verdict:
     """Who sent the mails of this record? record: row of dmarc_records, info: row of ip_info or None."""
     ip = record["source_ip"]
-    ptr = info["ptr"] if info else None
+    ptr = _confirmed_ptr(info)
     asn = info["asn"] if info else None
     dkim = _loads(record["dkim"])
+    header_from = record["header_from"] if "header_from" in record.keys() else ""
     for src in sources:
         if src.matches_ip(ip, ptr, asn):
             return Verdict(src.kind, src)
     for src in sources:
-        if src.matches_dkim(dkim):
+        if src.matches_dkim(dkim, header_from):
             return Verdict(src.kind, src)
     reasons = {r.get("type") for r in _loads(record["reasons"])}
     if reasons & {"forwarded", "trusted_forwarder", "mailing_list"}:
@@ -248,7 +260,7 @@ def classify(sources: list[Source], record, info) -> Verdict:
 
 def classify_ip(sources: list[Source], ip: str, info) -> Source | None:
     """Known source by IP data alone (for lists of sending IPs)."""
-    ptr = info["ptr"] if info else None
+    ptr = _confirmed_ptr(info)
     asn = info["asn"] if info else None
     for src in sources:
         if src.matches_ip(ip, ptr, asn):

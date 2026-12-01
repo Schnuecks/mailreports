@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import secrets
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -49,13 +50,19 @@ class Formatter:
     def date(self, ts) -> str:
         if not ts:
             return "–"
-        dt = datetime.fromtimestamp(int(ts), self.tz)
+        try:
+            dt = datetime.fromtimestamp(int(ts), self.tz)
+        except (OverflowError, OSError, ValueError):
+            return "–"
         return dt.strftime("%d.%m.%Y") if i18n.current() == "de" else dt.strftime("%Y-%m-%d")
 
     def datetime(self, ts) -> str:
         if not ts:
             return "–"
-        dt = datetime.fromtimestamp(int(ts), self.tz)
+        try:
+            dt = datetime.fromtimestamp(int(ts), self.tz)
+        except (OverflowError, OSError, ValueError):
+            return "–"
         return dt.strftime("%d.%m.%Y %H:%M") if i18n.current() == "de" else dt.strftime("%Y-%m-%d %H:%M")
 
     def day(self, d) -> str:
@@ -74,11 +81,12 @@ def bar_chart(daily, fmt: Formatter, height: int = 120, label: str = "") -> Mark
     """Stacked daily bars (passed below, failed on top) with a tooltip per day."""
     if not daily:
         return Markup("")
-    peak = max((ok + bad for _, ok, bad in daily), default=0) or 1
+    peak = max((max(0, ok) + max(0, bad) for _, ok, bad in daily), default=0) or 1
     step = 12
     width = step * len(daily)
     bars = []
     for i, (d, ok, bad) in enumerate(daily):
+        ok, bad = max(0, ok), max(0, bad)
         x = i * step + 1.5
         w = step - 3
         h_ok = ok / peak * (height - 4)
@@ -129,6 +137,8 @@ def setup(service) -> None:
 
 PERIODS = (7, 30, 90, 365)
 COOKIE = "mailreports_session"
+OIDC_COOKIE = "mailreports_oidc"
+MAX_PAGE = 100_000
 
 
 def peer_ip(request) -> str:
@@ -150,7 +160,8 @@ def client_ip(request) -> str:
     forged by anybody who reaches the port directly)."""
     peer = peer_ip(request)
     networks = request.app.state.svc.settings.trusted_proxies
-    forwarded = request.headers.get("x-forwarded-for", "")
+    forwarded = (", ".join(request.headers.getlist("x-forwarded-for"))
+                 if hasattr(request.headers, "getlist") else request.headers.get("x-forwarded-for", ""))
     if not networks or not forwarded or not _trusted(peer, networks):
         return peer
     for part in reversed([p.strip() for p in forwarded.split(",") if p.strip()]):
@@ -166,13 +177,23 @@ def client_ip(request) -> str:
 def cookie_secure(request, settings) -> bool:
     if settings.cookie_secure is not None:
         return settings.cookie_secure
-    return request.url.scheme == "https" or settings.public_url.startswith("https://")
+    if request.url.scheme == "https" or settings.public_url.startswith("https://"):
+        return True
+    if settings.trusted_proxies and _trusted(peer_ip(request), settings.trusted_proxies):
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+    return False
 
 
 def session_cookie(request, settings) -> str:
     """Over HTTPS with the __Host- prefix: the browser then accepts the cookie only from
     exactly this address, only over HTTPS and for all paths."""
     return f"__Host-{COOKIE}" if cookie_secure(request, settings) else COOKIE
+
+
+def oidc_cookie(request, settings) -> str:
+    return f"__Host-{OIDC_COOKIE}" if cookie_secure(request, settings) else OIDC_COOKIE
 
 
 def days_of(request) -> int:
@@ -185,7 +206,7 @@ def days_of(request) -> int:
 
 def page_of(request) -> int:
     try:
-        return max(1, int(request.query_params.get("page", "1")))
+        return min(max(1, int(request.query_params.get("page", "1"))), MAX_PAGE)
     except ValueError:
         return 1
 
@@ -214,7 +235,6 @@ def check_csrf(request, token: str) -> bool:
     acc = account(request)
     if acc is None:
         return not request.app.state.svc.settings.accounts_enabled
-    import secrets
     return bool(token) and secrets.compare_digest(acc["s_csrf"], token)
 
 

@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS dmarc_reports (
     UNIQUE (org_name, report_id)
 );
 CREATE INDEX IF NOT EXISTS dmarc_reports_domain ON dmarc_reports (domain, date_begin);
+CREATE INDEX IF NOT EXISTS dmarc_reports_end ON dmarc_reports (date_end);
+CREATE INDEX IF NOT EXISTS dmarc_reports_domain_end ON dmarc_reports (domain, date_end);
 
 CREATE TABLE IF NOT EXISTS dmarc_records (
     id INTEGER PRIMARY KEY,
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS dmarc_records (
 );
 CREATE INDEX IF NOT EXISTS dmarc_records_report ON dmarc_records (report_id);
 CREATE INDEX IF NOT EXISTS dmarc_records_ip ON dmarc_records (source_ip);
+CREATE INDEX IF NOT EXISTS dmarc_records_failed ON dmarc_records (report_id) WHERE dmarc_pass = 0;
 
 CREATE TABLE IF NOT EXISTS tls_reports (
     id INTEGER PRIMARY KEY,
@@ -64,6 +67,7 @@ CREATE TABLE IF NOT EXISTS tls_reports (
     received_at INTEGER NOT NULL,
     UNIQUE (org_name, report_id)
 );
+CREATE INDEX IF NOT EXISTS tls_reports_end ON tls_reports (date_end);
 
 CREATE TABLE IF NOT EXISTS tls_policies (
     id INTEGER PRIMARY KEY,
@@ -157,6 +161,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_used_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id);
+CREATE INDEX IF NOT EXISTS sessions_exp ON sessions (expires_at);
 
 CREATE TABLE IF NOT EXISTS pending_logins (
     id INTEGER PRIMARY KEY,
@@ -172,6 +178,7 @@ CREATE TABLE IF NOT EXISTS recovery_codes (
     code_hash TEXT NOT NULL,
     used_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS recovery_user ON recovery_codes (user_id);
 
 CREATE TABLE IF NOT EXISTS passkeys (
     id INTEGER PRIMARY KEY,
@@ -183,6 +190,7 @@ CREATE TABLE IF NOT EXISTS passkeys (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys (user_id);
 
 CREATE TABLE IF NOT EXISTS webauthn_challenges (
     id INTEGER PRIMARY KEY,
@@ -213,6 +221,7 @@ CREATE TABLE IF NOT EXISTS login_events (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS login_events_created ON login_events (created_at);
+CREATE INDEX IF NOT EXISTS login_events_known ON login_events (username COLLATE NOCASE, ip, success);
 
 CREATE TABLE IF NOT EXISTS notifications (
     key TEXT PRIMARY KEY,
@@ -256,21 +265,43 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as con:
+            con.execute("PRAGMA journal_mode = WAL")
+            con.execute("PRAGMA synchronous = NORMAL")
             con.executescript(SCHEMA)
             con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
             # Columns added after a table first appeared (test build 0.2.0-rc.1)
             if "link_user_id" not in {r[1] for r in con.execute("PRAGMA table_info(oidc_flows)")}:
                 con.execute("ALTER TABLE oidc_flows ADD COLUMN link_user_id INTEGER")
+            try:
+                con.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_oidc_sub ON users (oidc_sub) WHERE oidc_sub != ''")
+            except sqlite3.IntegrityError:
+                pass
 
     @contextmanager
     def connect(self):
         con = sqlite3.connect(self.path, timeout=30)
         con.row_factory = sqlite3.Row
-        con.execute("PRAGMA foreign_keys = ON")
-        con.execute("PRAGMA journal_mode = WAL")
         try:
+            con.execute("PRAGMA foreign_keys = ON")
             with con:
                 yield con
+        finally:
+            con.close()
+
+    @contextmanager
+    def write(self):
+        """Immediate write transaction: prevents SQLITE_BUSY_SNAPSHOT on read-then-write paths."""
+        con = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        con.row_factory = sqlite3.Row
+        try:
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                yield con
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            con.execute("COMMIT")
         finally:
             con.close()
 
@@ -297,7 +328,7 @@ class Database:
 
     def add_dmarc(self, rep: DmarcReport, mail_id: int | None = None, raw: bytes = b"") -> int | None:
         """Store a report; None if it is already known (same organisation and report id)."""
-        with _lock, self.connect() as con:
+        with _lock, self.write() as con:
             cur = con.execute(
                 """INSERT OR IGNORE INTO dmarc_reports
                    (org_name, org_email, report_id, domain, date_begin, date_end,
@@ -321,7 +352,7 @@ class Database:
             return rid
 
     def add_tls(self, rep: TlsReport, mail_id: int | None = None, raw: bytes = b"") -> int | None:
-        with _lock, self.connect() as con:
+        with _lock, self.write() as con:
             cur = con.execute(
                 """INSERT OR IGNORE INTO tls_reports
                    (org_name, report_id, date_begin, date_end, contact, mail_id, received_at)
@@ -368,23 +399,28 @@ class Database:
         """Deletes old data. retention_days 0 keeps reports forever."""
         now = int(time.time())
         out = {"dmarc": 0, "tls": 0}
-        with self.connect() as con:
+        with self.write() as con:
             if retention_days > 0:
                 cutoff = now - retention_days * 86400
-                out["dmarc"] = con.execute("DELETE FROM dmarc_reports WHERE date_end < ?", (cutoff,)).rowcount
-                out["tls"] = con.execute("DELETE FROM tls_reports WHERE date_end < ?", (cutoff,)).rowcount
+                out["dmarc"] = con.execute(
+                    "DELETE FROM dmarc_reports WHERE date_end < ? OR received_at < ?", (cutoff, cutoff)).rowcount
+                out["tls"] = con.execute(
+                    "DELETE FROM tls_reports WHERE date_end < ? OR received_at < ?", (cutoff, cutoff)).rowcount
             for kind, table in (("dmarc", "dmarc_reports"), ("tls", "tls_reports")):
                 con.execute(f"DELETE FROM raw_reports WHERE kind = ? AND report_id NOT IN (SELECT id FROM {table})",
                             (kind,))
             con.execute("DELETE FROM mails WHERE processed_at < ?", (now - 180 * 86400,))
             con.execute("DELETE FROM login_events WHERE created_at < ?", (now - 365 * 86400,))
             con.execute("DELETE FROM dns_changes WHERE created_at < ?", (now - 365 * 86400,))
+            con.execute("DELETE FROM notifications WHERE last_sent < ?", (now - 90 * 86400,))
             con.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
             con.execute("DELETE FROM pending_logins WHERE expires_at < ?", (now,))
             con.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?", (now,))
             con.execute("DELETE FROM oidc_flows WHERE expires_at < ?", (now,))
             con.execute("""DELETE FROM ip_info WHERE updated_at < ? AND ip NOT IN (
-                SELECT source_ip FROM dmarc_records UNION SELECT sending_mta_ip FROM tls_failures)""",
+                SELECT source_ip FROM dmarc_records
+                UNION SELECT sending_mta_ip FROM tls_failures
+                WHERE sending_mta_ip IS NOT NULL AND sending_mta_ip != '')""",
                         (now - 30 * 86400,))
         return out
 
@@ -402,27 +438,39 @@ class Database:
                     out[row["ip"]] = row
         return out
 
-    def save_ip_info(self, ip: str, info: dict) -> None:
-        with self.connect() as con:
-            con.execute(
+    def save_ip_info(self, ip: str, info: dict, updated_at: int | None = None) -> None:
+        self.save_ip_info_many([(ip, info, updated_at)])
+
+    def save_ip_info_many(self, items: list[tuple[str, dict, int | None]]) -> None:
+        if not items:
+            return
+        now = int(time.time())
+        rows = [
+            (ip, info.get("ptr"), info.get("ptr_confirmed"), info.get("country"),
+             json.dumps(info["country_names"]) if info.get("country_names") else None, info.get("city"),
+             info.get("asn"), info.get("as_org"), now if ts is None else ts)
+            for ip, info, ts in items
+        ]
+        with self.write() as con:
+            con.executemany(
                 """INSERT INTO ip_info (ip, ptr, ptr_confirmed, country, country_names, city, asn, as_org, updated_at)
                    VALUES (?,?,?,?,?,?,?,?,?)
                    ON CONFLICT (ip) DO UPDATE SET ptr=excluded.ptr, ptr_confirmed=excluded.ptr_confirmed,
                      country=excluded.country, country_names=excluded.country_names, city=excluded.city,
                      asn=excluded.asn, as_org=excluded.as_org, updated_at=excluded.updated_at""",
-                (ip, info.get("ptr"), info.get("ptr_confirmed"), info.get("country"),
-                 json.dumps(info["country_names"]) if info.get("country_names") else None, info.get("city"),
-                 info.get("asn"), info.get("as_org"), int(time.time())))
+                rows)
 
-    def ips_without_info(self, max_age_days: int = 30) -> list[str]:
+    def ips_without_info(self, max_age_days: int = 30, limit: int = 100) -> list[str]:
         cutoff = int(time.time()) - max_age_days * 86400
         with self.connect() as con:
             rows = con.execute(
                 """SELECT ip FROM (
                        SELECT source_ip AS ip FROM dmarc_records
-                       UNION SELECT sending_mta_ip FROM tls_failures WHERE sending_mta_ip != ''
+                       UNION SELECT sending_mta_ip FROM tls_failures
+                       WHERE sending_mta_ip IS NOT NULL AND sending_mta_ip != ''
                    ) LEFT JOIN ip_info USING (ip)
-                   WHERE ip_info.ip IS NULL OR ip_info.updated_at < ?""", (cutoff,)).fetchall()
+                   WHERE ip_info.ip IS NULL OR ip_info.updated_at < ?
+                   LIMIT ?""", (cutoff, limit)).fetchall()
         return [r["ip"] for r in rows if r["ip"]]
 
     # ------------------------------------------------------------ read-only IMAP

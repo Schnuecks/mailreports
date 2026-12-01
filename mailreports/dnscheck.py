@@ -18,7 +18,9 @@ import urllib.request
 from dataclasses import dataclass, field
 
 import dns.exception
+import dns.name
 import dns.resolver
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
@@ -28,7 +30,31 @@ log = logging.getLogger(__name__)
 
 TIMEOUT = 4
 CACHE_SECONDS = 600
+MAX_CACHE = 256
 SPF_LOOKUP_LIMIT = 10
+_SPF_MAX_EVAL = 20
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_SELECTOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}(?:\.[A-Za-z0-9_-]{1,63})*$")
+_BAD_NAME_ERRORS = (
+    dns.name.EmptyLabel,
+    dns.name.LabelTooLong,
+    dns.name.NameTooLong,
+    dns.name.BadEscape,
+    dns.exception.SyntaxError,
+    dns.resolver.YXDOMAIN,
+)
+
+
+def _has_version(record: str, prefix: str) -> bool:
+    low = record.strip().lower()
+    return low == prefix or low.startswith((prefix + ";", prefix + " ", prefix + "\t"))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise DnsError("redirects not allowed")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 @dataclass
@@ -67,9 +93,9 @@ def _resolver() -> dns.resolver.Resolver:
 def txt(name: str) -> list[str]:
     try:
         answer = _resolver().resolve(name, "TXT")
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, *_BAD_NAME_ERRORS):
         return []
-    except (dns.exception.Timeout, dns.resolver.NoNameservers) as exc:
+    except dns.exception.DNSException as exc:
         raise DnsError(str(exc)) from exc
     return [b"".join(r.strings).decode("utf-8", "replace") for r in answer]
 
@@ -77,9 +103,9 @@ def txt(name: str) -> list[str]:
 def mx(domain: str) -> list[str]:
     try:
         answer = _resolver().resolve(domain, "MX")
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, *_BAD_NAME_ERRORS):
         return []
-    except (dns.exception.Timeout, dns.resolver.NoNameservers) as exc:
+    except dns.exception.DNSException as exc:
         raise DnsError(str(exc)) from exc
     return [str(r.exchange).rstrip(".").lower() for r in sorted(answer, key=lambda r: r.preference)]
 
@@ -88,9 +114,7 @@ def has_record(name: str, rtype: str) -> bool:
     try:
         _resolver().resolve(name, rtype)
         return True
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-        return False
-    except (dns.exception.Timeout, dns.resolver.NoNameservers):
+    except dns.exception.DNSException:
         return False
 
 
@@ -107,7 +131,7 @@ def tags(record: str) -> dict[str, str]:
 
 def check_dmarc(domain: str, mailbox: str) -> Section:
     sec = Section("dmarc", N_("DMARC"))
-    records = [t for t in txt(f"_dmarc.{domain}") if t.lower().startswith("v=dmarc1")]
+    records = [t for t in txt(f"_dmarc.{domain}") if _has_version(t, "v=dmarc1")]
     if not records:
         sec.add("bad", N_("Kein DMARC-Eintrag unter _dmarc.{domain} gefunden."), domain=domain)
         return sec
@@ -136,9 +160,13 @@ def check_dmarc(domain: str, mailbox: str) -> Section:
         if mailbox and "@" in mailbox and mailbox.lower() not in addresses:
             sec.add("warn", N_("rua= enthält das abgerufene Postfach {mailbox} nicht."), mailbox=mailbox)
         for addr in addresses:
-            target = addr.rsplit("@", 1)[-1]
-            if target != domain and not target.endswith("." + domain):
-                auth = [x for x in txt(f"{domain}._report._dmarc.{target}") if x.lower().startswith("v=dmarc1")]
+            if "@" not in addr:
+                continue
+            target = addr.rsplit("@", 1)[-1].rstrip(".")
+            if not target:
+                continue
+            if target != domain and not target.endswith("." + domain) and not domain.endswith("." + target):
+                auth = [x for x in txt(f"{domain}._report._dmarc.{target}") if _has_version(x, "v=dmarc1")]
                 if auth:
                     sec.add("ok", N_("Berichte an {target} sind dort freigegeben."), target=target)
                 else:
@@ -156,21 +184,32 @@ def _spf_record(domain: str) -> list[str]:
     return [t for t in txt(domain) if t.lower() == "v=spf1" or t.lower().startswith("v=spf1 ")]
 
 
-def _count_lookups(domain: str, seen: set[str], depth: int = 0) -> int:
-    if depth > 10 or domain in seen:
+def _count_lookups(domain: str, path: set[str], budget: list[int], depth: int = 0) -> int:
+    domain = domain.lower().rstrip(".")
+    if not domain or "%{" in domain or depth > SPF_LOOKUP_LIMIT or budget[0] <= 0:
         return 0
-    seen.add(domain)
+    if domain in path:
+        budget[0] = 0
+        return SPF_LOOKUP_LIMIT + 1
     records = _spf_record(domain)
     if not records:
         return 0
+    terms = [t.lower() for t in records[0].split()[1:]]
+    has_all = any(t in ("all", "+all", "-all", "~all", "?all") for t in terms)
+    next_path = path | {domain}
     total = 0
-    for term in records[0].split()[1:]:
-        term = term.lstrip("+-~?").lower()
+    for raw in terms:
+        if budget[0] <= 0:
+            break
+        term = raw[1:] if raw[:1] in "+-~?" else raw
         if term.startswith("include:"):
-            total += 1 + _count_lookups(term[8:], seen, depth + 1)
-        elif term.startswith("redirect="):
-            total += 1 + _count_lookups(term[9:], seen, depth + 1)
+            budget[0] -= 1
+            total += 1 + _count_lookups(term[8:], next_path, budget, depth + 1)
+        elif term.startswith("redirect=") and not has_all:
+            budget[0] -= 1
+            total += 1 + _count_lookups(term[9:], next_path, budget, depth + 1)
         elif term in ("a", "mx", "ptr") or term.startswith(("a:", "a/", "mx:", "mx/", "ptr:", "exists:")):
+            budget[0] -= 1
             total += 1
     return total
 
@@ -185,8 +224,8 @@ def check_spf(domain: str) -> Section:
         sec.add("bad", N_("Mehrere SPF-Einträge gefunden; das ist ungültig und führt zu einem Fehler bei der Prüfung."))
     sec.record = records[0]
     terms = records[0].lower().split()[1:]
-    final = next((t for t in terms if t.endswith("all") and t.lstrip("+-~?") == "all"), "")
-    if final in ("-all",):
+    final = next((t for t in terms if t in ("all", "+all", "-all", "~all", "?all")), "")
+    if final == "-all":
         sec.add("ok", N_("Endet mit -all: Alle anderen Server sind ausdrücklich nicht erlaubt."))
     elif final == "~all":
         sec.add("ok", N_("Endet mit ~all (Softfail); mit DMARC ist das üblich."))
@@ -196,9 +235,10 @@ def check_spf(domain: str) -> Section:
         sec.add("bad", N_("Endet mit +all: Jeder Server der Welt darf im Namen der Domain senden."))
     elif not any(t.startswith("redirect=") for t in terms):
         sec.add("warn", N_("Kein abschließendes all-Element vorhanden."))
-    if any(t.lstrip("+-~?").startswith("ptr") for t in terms):
+    if any((t[1:] if t[:1] in "+-~?" else t) == "ptr"
+           or (t[1:] if t[:1] in "+-~?" else t).startswith("ptr:") for t in terms):
         sec.add("warn", N_("Der Mechanismus ptr ist veraltet und sollte nicht mehr verwendet werden."))
-    lookups = _count_lookups(domain, set())
+    lookups = _count_lookups(domain, set(), [_SPF_MAX_EVAL])
     if lookups > SPF_LOOKUP_LIMIT:
         sec.add("bad", N_("{n} DNS-Abfragen nötig; erlaubt sind höchstens 10, sonst schlägt SPF fehl."), n=lookups)
     else:
@@ -221,10 +261,11 @@ def _key_bits(p: str) -> tuple[str, int]:
 
 def check_dkim(domain: str, selectors: list[str]) -> Section:
     sec = Section("dkim", N_("DKIM"))
-    if not selectors:
+    valid = [sel for sel in selectors if _SELECTOR_RE.match(sel)]
+    if not valid:
         sec.add("info", N_("In den Berichten wurde noch kein DKIM-Selektor dieser Domain gesehen."))
         return sec
-    for sel in selectors:
+    for sel in valid:
         name = f"{sel}._domainkey.{domain}"
         records = [t for t in txt(name) if "p=" in t]
         if not records:
@@ -237,11 +278,18 @@ def check_dkim(domain: str, selectors: list[str]) -> Section:
             sec.add("info", N_("Selektor {sel}: Schlüssel widerrufen (leeres p=)."), sel=sel)
             continue
         if t.get("k", "rsa").lower() == "ed25519":
-            sec.add("ok", N_("Selektor {sel}: Ed25519-Schlüssel."), sel=sel)
+            try:
+                raw_key = base64.b64decode(p, validate=True)
+                if len(raw_key) != 32:
+                    raise ValueError("invalid ed25519 key length")
+            except ValueError:
+                sec.add("bad", N_("Selektor {sel}: Der Schlüssel lässt sich nicht lesen."), sel=sel)
+            else:
+                sec.add("ok", N_("Selektor {sel}: Ed25519-Schlüssel."), sel=sel)
             continue
         try:
             algo, bits = _key_bits(p)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, UnsupportedAlgorithm):
             sec.add("bad", N_("Selektor {sel}: Der Schlüssel lässt sich nicht lesen."), sel=sel)
             continue
         if algo == "RSA" and bits < 1024:
@@ -256,6 +304,14 @@ def check_dkim(domain: str, selectors: list[str]) -> Section:
 
 # ---------------------------------------------------------------- MTA-STS, TLS-RPT, MX/DANE
 
+def _is_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None or addr in _NAT64:
+            return False
+    return (addr.is_global and not addr.is_multicast and not addr.is_private
+            and not addr.is_loopback and not addr.is_link_local and not addr.is_reserved)
+
+
 def _public_host(host: str) -> bool:
     """True if every address of host is public (no internal targets for the policy fetch)."""
     try:
@@ -263,7 +319,7 @@ def _public_host(host: str) -> bool:
     except (OSError, UnicodeError):
         return False
     addrs = {ipaddress.ip_address(i[4][0]) for i in infos}
-    return bool(addrs) and all(a.is_global for a in addrs)
+    return bool(addrs) and all(_is_public_ip(a) for a in addrs)
 
 
 def fetch_sts_policy(domain: str) -> str:
@@ -271,7 +327,12 @@ def fetch_sts_policy(domain: str) -> str:
     if not _public_host(host):
         raise DnsError("not a public address")
     req = urllib.request.Request(f"https://{host}/.well-known/mta-sts.txt", headers={"User-Agent": "mailreports"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl.create_default_context()) as resp:  # noqa: S310
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    with opener.open(req, timeout=TIMEOUT) as resp:
         return resp.read(65536).decode("utf-8", "replace")
 
 
@@ -284,7 +345,7 @@ def _mx_matches(host: str, pattern: str) -> bool:
 
 def check_mta_sts(domain: str, mx_hosts: list[str]) -> Section:
     sec = Section("mta_sts", N_("MTA-STS"))
-    records = [t for t in txt(f"_mta-sts.{domain}") if t.lower().startswith("v=stsv1")]
+    records = [t for t in txt(f"_mta-sts.{domain}") if _has_version(t, "v=stsv1")]
     if not records:
         sec.add("info", N_("Kein MTA-STS: Verschlüsselung bei der Zustellung wird nicht erzwungen."))
         return sec
@@ -319,7 +380,7 @@ def check_mta_sts(domain: str, mx_hosts: list[str]) -> Section:
 
 def check_tlsrpt(domain: str) -> Section:
     sec = Section("tlsrpt", N_("TLS-RPT"))
-    records = [t for t in txt(f"_smtp._tls.{domain}") if t.lower().startswith("v=tlsrptv1")]
+    records = [t for t in txt(f"_smtp._tls.{domain}") if _has_version(t, "v=tlsrptv1")]
     if not records:
         sec.add("warn", N_("Kein TLS-RPT-Eintrag: Es werden keine TLS-Berichte versendet."))
         return sec
@@ -338,11 +399,12 @@ def check_mx(domain: str, mx_hosts: list[str]) -> Section:
         sec.record = "MX 0 ."
         sec.add("info", N_("Null-MX (RFC 7505): Die Domain empfängt ausdrücklich keine E-Mails."))
         return sec
-    if not mx_hosts:
+    hosts = [h for h in mx_hosts if h]
+    if not hosts:
         sec.add("warn", N_("Keine MX-Einträge: Die Domain empfängt keine E-Mails."))
         return sec
-    sec.record = ", ".join(mx_hosts)
-    for host in mx_hosts:
+    sec.record = ", ".join(hosts)
+    for host in hosts:
         if has_record(f"_25._tcp.{host}", "TLSA"):
             sec.add("ok", N_("{host}: TLSA-Eintrag vorhanden (DANE)."), host=host)
         else:
@@ -355,7 +417,7 @@ def check_mx(domain: str, mx_hosts: list[str]) -> Section:
 def check_bimi(domain: str, dmarc: Section) -> Section:
     """Brand logo (default selector). The logo itself is not downloaded."""
     sec = Section("bimi", N_("BIMI"))
-    records = [t for t in txt(f"default._bimi.{domain}") if t.lower().startswith("v=bimi1")]
+    records = [t for t in txt(f"default._bimi.{domain}") if _has_version(t, "v=bimi1")]
     if not records:
         sec.add("info", N_("Kein BIMI-Eintrag. Das ist optional: Mit BIMI zeigen unterstützende Postfächer das "
                            "Logo der Marke neben den E-Mails."))
@@ -394,16 +456,18 @@ def check_bimi(domain: str, dmarc: Section) -> Section:
 
 # ---------------------------------------------------------------- all together
 
-_cache: dict[str, tuple[float, list[Section]]] = {}
+_cache: dict[tuple, tuple[float, list[Section]]] = {}
 _lock = threading.Lock()
 
 
 def check_domain(domain: str, selectors: list[str], mailbox: str, refresh: bool = False) -> list[Section]:
+    key = (domain, tuple(selectors), mailbox)
     with _lock:
-        hit = _cache.get(domain)
+        hit = _cache.get(key)
         if hit and not refresh and hit[0] > time.time():
             return hit[1]
     sections: list[Section] = []
+    failed = False
     try:
         mx_hosts = mx(domain)
         dmarc = check_dmarc(domain, mailbox)
@@ -411,9 +475,18 @@ def check_domain(domain: str, selectors: list[str], mailbox: str, refresh: bool 
                     check_mx(domain, mx_hosts), check_mta_sts(domain, mx_hosts), check_tlsrpt(domain),
                     check_bimi(domain, dmarc)]
     except DnsError as exc:
+        failed = True
         err = Section("error", N_("DNS"))
         err.add("bad", N_("Die DNS-Abfrage ist fehlgeschlagen: {error}"), error=str(exc)[:200])
         sections.append(err)
-    with _lock:
-        _cache[domain] = (time.time() + CACHE_SECONDS, sections)
+    if not failed:
+        now = time.time()
+        with _lock:
+            if len(_cache) >= MAX_CACHE:
+                expired = [k for k, (exp, _) in _cache.items() if exp <= now]
+                for k in expired:
+                    _cache.pop(k, None)
+                while len(_cache) >= MAX_CACHE:
+                    _cache.pop(next(iter(_cache)))
+            _cache[key] = (now + CACHE_SECONDS, sections)
     return sections

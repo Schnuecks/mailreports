@@ -70,9 +70,14 @@ def ingest_payload(db: Database, payload: parsing.Payload, mail_id: int | None =
                     out.new_dmarc.append(rid)
             elif kind == "tls":
                 tls = parsing.parse_tls(f.data)
-                if not any(_ours(p.policy_domain, domains) for p in tls.policies):
-                    out.errors.append(f"{f.name}: TLS report for other domains, not in DOMAINS")
+                if not tls.policies:
+                    out.errors.append(f"{f.name}: TLS report without policies")
                     continue
+                if domains:
+                    tls.policies = [p for p in tls.policies if _ours(p.policy_domain, domains)]
+                    if not tls.policies:
+                        out.errors.append(f"{f.name}: TLS report for other domains, not in DOMAINS")
+                        continue
                 rid = db.add_tls(tls, mail_id, f.data)
                 if rid is None:
                     out.duplicates += 1
@@ -100,11 +105,13 @@ def ingest_mail(db: Database, raw: bytes, domains: list[str] | None = None) -> O
     mail_id = db.log_mail(message_id, subject[:300], sender[:300], "pending", "")
     out = Outcome()
     budget = parsing.Budget()   # one limit for all attachments of the mail
-    for payload in payloads:
-        out.merge(ingest_payload(db, payload, mail_id, budget, domains))
-    if not payloads:
-        out.errors.append("no attachment")
-    detail = "; ".join(out.errors)[:2000]
-    with db.connect() as con:
-        con.execute("UPDATE mails SET status = ?, detail = ? WHERE id = ?", (out.status, detail, mail_id))
+    try:
+        for payload in payloads:
+            out.merge(ingest_payload(db, payload, mail_id, budget, domains))
+        if not payloads:
+            out.errors.append("no attachment")
+    finally:
+        detail = "; ".join(out.errors)[:2000]
+        with db.connect() as con:
+            con.execute("UPDATE mails SET status = ?, detail = ? WHERE id = ?", (out.status, detail, mail_id))
     return out

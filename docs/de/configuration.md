@@ -147,6 +147,7 @@ Richtlinie) – geeignet für Dashboard-Widgets. `/metrics` liefert dasselbe im 
 | `GEOIP_CITY_DB`, `GEOIP_COUNTRY_DB`, `GEOIP_ASN_DB` | – | Stattdessen Pfade zu einzelnen Dateien |
 | `SOURCES_FILE` | `/config/sources.toml` | Bekannte Absender, siehe unten |
 | `DATA_DIR` | `/data` | Datenbank `mailreports.sqlite3` |
+| `BACKGROUND_TASKS` | `true` | `false`: deaktiviert Hintergrund-Abruf, tägliche DNS-Prüfung und Aufräumen |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` |
 
 IP-Daten werden zwischengespeichert und nach 30 Tagen erneuert.

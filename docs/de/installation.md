@@ -23,7 +23,8 @@ mkdir mailreports && cd mailreports
 curl -O https://raw.githubusercontent.com/Schnuecks/mailreports/main/compose.yaml
 curl -o .env https://raw.githubusercontent.com/Schnuecks/mailreports/main/.env.example
 curl -o sources.toml https://raw.githubusercontent.com/Schnuecks/mailreports/main/sources.example.toml
-mkdir secrets && printf '%s' 'dein-imap-passwort' > secrets/imap_password.txt
+mkdir data secrets && sudo chown 10001 data
+printf '%s' 'dein-imap-passwort' > secrets/imap_password.txt
 ```
 
 In `.env` `IMAP_HOST` und `IMAP_USER` eintragen, in `sources.toml` den eigenen Mailserver
@@ -35,10 +36,8 @@ docker compose exec mailreports python -m mailreports check   # prüft die IMAP-
 ```
 
 Die Seite ist unter http://localhost:8080 erreichbar. Der erste Abruf läuft direkt nach dem
-Start, danach alle 15 Minuten (`FETCH_INTERVAL`).
-
-Der Container läuft als Benutzer 10001. Bei einem eingebundenen Ordner `./data` muss dieser
-für ihn beschreibbar sein: `sudo chown 10001 data`.
+Start, danach alle 15 Minuten (`FETCH_INTERVAL`). Der Container läuft als Benutzer 10001,
+deshalb muss `./data` für diese UID beschreibbar sein (`sudo chown 10001 data`).
 
 ## 3. Hinter einem Reverse-Proxy mit Anmeldung
 
@@ -67,8 +66,7 @@ steht im Container-Log (`docker compose logs mailreports` zeigt bei jeder Anfrag
 Absenderadresse): bei einem Proxy-Container ist es seine IP im gemeinsamen Netz, bei einem
 Proxy mit `network_mode: host` das Gateway dieses Netzes (z. B. `172.20.0.1`). `AUTH_HEADER`
 ohne `TRUSTED_PROXIES` verweigert mailreports beim Start, ein ganzes vertrautes Netz führt
-zu einer Warnung im Log. `compose.traefik.yml` zeigt ein vollständiges Beispiel. Der
-angezeigte Name kommt aus `Remote-Name`, falls gesetzt.
+zu einer Warnung im Log. Der angezeigte Name kommt aus `Remote-Name`, falls gesetzt.
 
 ## 4. GeoIP (optional)
 

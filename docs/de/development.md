@@ -9,7 +9,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 ```
 
-Mit Beispieldaten starten – 45 Tage Berichte für `example.org` und `example.net`, nur mit
+Mit Beispieldaten starten – 30 Tage Berichte für `example.org` und `example.net`, nur mit
 Dokumentationsadressen:
 
 ```bash
@@ -35,10 +35,11 @@ für amd64 und arm64, startet es einmal und prüft es mit Trivy.
 
 ## Übersetzungen
 
-Die deutschen Texte im Code sind zugleich die Schlüssel. `mailreports/locales/en.json`
-ordnet ihnen das Englische zu; fehlt ein Eintrag, erscheint der deutsche Text. Platzhalter
-stehen in geschweiften Klammern und müssen auch in der Übersetzung vorkommen (ein Test
-prüft das):
+Die deutschen Texte im Code sind zugleich die Schlüssel. `mailreports/locales/` enthält die
+Übersetzungskataloge (`en.json`, `es.json`, `fr.json`, `it.json`, `nl.json`); neue
+Schlüssel müssen in allen Katalogen ergänzt werden (`tools/i18n_extract.py` schlägt fehl,
+wenn ein Schlüssel fehlt). Platzhalter stehen in geschweiften Klammern und müssen auch in
+der Übersetzung vorkommen (ein Test prüft das):
 
 ```python
 _("{n} Mails", n=3)
