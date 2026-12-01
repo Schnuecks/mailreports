@@ -2,6 +2,31 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.2
+
+- **Security and report parsing:** strict validation for report domains, timestamps, counts, IP
+  addresses, and JSON structure; uncompressed attachments are counted against the unpack budget;
+  multi-policy TLS reports are filtered per domain against `DOMAINS`; Prometheus labels are
+  escaped and raw report download filenames are restricted to ASCII.
+- **Sign-in and access control:** `/account/2fa/start` is refused when an authenticator app is
+  already enabled, 2FA and password-change endpoints are rate-limited, only one pending login is
+  kept per account, `__Host-` logout cookies are deleted with `Secure`, OIDC state and language
+  cookies carry hardened flags, multiple `X-Forwarded-For` headers are handled, and OIDC group,
+  redirect and issuer checks are tightened. `/domain/.../dns?refresh=1` and operational details on
+  `/status` are restricted to administrators.
+- **DNS, notifications and classification:** HTTP redirects are disabled for MTA-STS policy
+  fetches and ntfy/webhook notifications, SPF lookup counting handles loops and diamond includes
+  within a bounded budget, invalid DKIM selectors are skipped safely, and known senders require
+  forward-confirmed PTR and aligned DKIM domains when `dkim_domains` is omitted.
+- **Stability, SQLite and performance:** WAL mode is configured once on startup, write paths use
+  `BEGIN IMMEDIATE`, WebAuthn challenges and OIDC flows are consumed atomically, missing indexes
+  were added, reverse DNS uses `dnspython` with explicit timeouts, CSV export streams rows,
+  blocking I/O in async routes runs in worker threads, and plaintext notification secrets are
+  encrypted on startup once `SECRET_KEY` is set.
+- **CI, docs and dependencies:** the smoke test and Trivy scan now gate image pushes, Docker
+  layer caching was improved, reverse-proxy and SSO docs were neutralised, and Python
+  dependencies were updated.
+
 ## 1.1.1
 
 - **Security updates in the image:** the image now installs the Debian security updates that the base image does not contain yet. This fixes two vulnerabilities in zlib (CVE-2026-76844, CVE-2026-85091) and one in apt (CVE-2026-109518) that the weekly image scan reported.
