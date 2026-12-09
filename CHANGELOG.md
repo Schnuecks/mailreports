@@ -2,6 +2,11 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.3
+
+- **Security updates in the image:** the image now ships OpenSSL 3.5.10 from the Debian security updates. This fixes two vulnerabilities (CVE-2026-107494, CVE-2026-124709) that the weekly image scan reported.
+- Updated dependencies: uvicorn 0.55.0 and a newer Python 3.15 base image.
+
 ## 1.1.2
 
 - **Security and report parsing:** strict validation for report domains, timestamps, counts, IP
