@@ -2,11 +2,12 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.1.4
 
 - **App icon:** mailreports now has its own icon when you add it to the home screen of a phone or
   tablet or install it as an app. The icon follows `THEME`, the name follows `APP_TITLE`.
 - `/favicon.ico` now returns the icon instead of redirecting to the sign-in page.
+- Updated dependencies, including cryptography 51.0.1.
 
 ## 1.1.3
 
