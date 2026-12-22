@@ -30,7 +30,7 @@ zählt als doppelt.
 |---|---|---|
 | `APP_TITLE` | `mailreports` | Name in der Kopfleiste und im Browser-Tab |
 | `THEME` | neutral | Farbschema: `neutral` (Grau und Blau) oder `olive` (Olivgrün); hell und dunkel richten sich nach dem Gerät |
-| `LOGO_URL` | eingebautes Symbol | Logo (34 px in der Kopfleiste) und Favicon, z. B. eine HTTPS-Adresse |
+| `LOGO_URL` | eingebautes Symbol | Logo (34 px in der Kopfleiste) und Favicon, z. B. eine HTTPS-Adresse. Das App-Symbol für den Startbildschirm bleibt das eingebaute und richtet sich nach `THEME` |
 | `DEFAULT_LANGUAGE` | Browsersprache | `de`, `en`, `fr`, `es`, `it` oder `nl` |
 | `DOMAINS` | alle | Kommagetrennt: die eigenen Domains, in der Reihenfolge der Übersicht. Berichte für andere Domains werden nicht gespeichert (Subdomains der eigenen schon) – empfohlen, weil jeder Berichte an die öffentliche Berichtsadresse schicken kann |
 | `TZ` | `UTC` | Zeitzone für Datumsangaben, z. B. `Europe/Berlin` |

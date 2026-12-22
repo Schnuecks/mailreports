@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -168,3 +170,21 @@ def test_language_switch_stays_on_this_site(client):
     assert r.headers["location"] == "/"
     r = client.get("/lang/en", headers={"referer": "http://testserver/reports?days=7"}, follow_redirects=False)
     assert r.headers["location"] == "/reports?days=7"
+
+
+@pytest.mark.parametrize("theme", ["neutral", "olive"])
+def test_icons_without_sign_in(tmp_path, theme):
+    settings = make_settings(tmp_path, theme=theme, app_title="Reports", auth_disabled=False,
+                             admin_password="correct horse battery")
+    client = TestClient(create_app(Service(settings)), follow_redirects=False)
+    assert client.get("/").status_code == 303
+    page = client.get("/login").text
+    touch = re.search(r'rel="apple-touch-icon" href="([^"]+)"', page).group(1)
+    assert f"/{theme}-180.png" in touch
+    manifest = client.get(re.search(r'rel="manifest" href="([^"]+)"', page).group(1))
+    assert manifest.headers["content-type"].startswith("application/manifest+json")
+    assert manifest.json()["name"] == "Reports"
+    for url in [touch, "/apple-touch-icon.png", *(i["src"] for i in manifest.json()["icons"])]:
+        r = client.get(url)
+        assert r.status_code == 200 and r.content.startswith(b"\x89PNG")
+    assert client.get("/favicon.ico").content.startswith(b"\x00\x00\x01\x00")
