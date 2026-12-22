@@ -29,7 +29,7 @@ A report that is already stored (same organisation and report ID) counts as a du
 |---|---|---|
 | `APP_TITLE` | `mailreports` | Name in the header and the browser tab |
 | `THEME` | neutral | Colour scheme: `neutral` (grey and blue) or `olive` (olive green); light and dark follow the device |
-| `LOGO_URL` | built-in icon | Logo (34 px in the header) and favicon, e.g. an HTTPS URL |
+| `LOGO_URL` | built-in icon | Logo (34 px in the header) and favicon, e.g. an HTTPS URL. The app icon for the home screen stays the built-in one and follows `THEME` |
 | `DEFAULT_LANGUAGE` | browser language | `de`, `en`, `fr`, `es`, `it` or `nl` |
 | `DOMAINS` | all | Comma-separated: your domains, in the order of the overview. Reports for other domains are not stored (subdomains of yours are) – recommended, because anybody can send reports to the public report address |
 | `TZ` | `UTC` | Time zone for dates, e.g. `Europe/Berlin` |

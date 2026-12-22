@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}{% endblock %} · {{ app_title or "mailreports" }}</title>
 <link rel="icon" href="{{ logo_url }}">
+<link rel="apple-touch-icon" href="/static/icons/{{ theme }}-180.png?v={{ version }}">
+{# With credentials, otherwise a sign-in proxy in front redirects the request #}
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="stylesheet" href="/static/style.css?v={{ version }}">
 <script src="/static/app.js?v={{ version }}" defer></script>
 <script src="/static/passkeys.js?v={{ version }}" defer></script>

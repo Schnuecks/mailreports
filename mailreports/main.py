@@ -17,7 +17,14 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 from . import (
@@ -84,7 +91,8 @@ def _csv_cell(value):
     text = "" if value is None else str(value)
     return "'" + text if text.lstrip(" ")[:1] in ("=", "+", "-", "@", "\t", "\r", "\n") else value
 # Reachable without a session (built-in accounts)
-PUBLIC_PATHS = ("/static/", "/login", "/setup", "/oidc/callback", "/lang/")
+PUBLIC_PATHS = ("/static/", "/login", "/setup", "/oidc/callback", "/lang/",
+                "/favicon.ico", "/apple-touch-icon.png", "/manifest.webmanifest")
 # Only for admins
 ADMIN_PATHS = ("/users", "/sign-ins", "/fetch", "/upload", "/settings", "/known-sources")
 
@@ -286,6 +294,28 @@ def create_app(service: Service | None = None) -> FastAPI:
             log.exception("health check: database not readable")
             return JSONResponse({"status": "error", "detail": "database not readable"}, status_code=503)
         return {"status": "ok", "version": __version__}
+
+    icons = Path(__file__).parent / "static" / "icons"
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return FileResponse(icons / f"{settings.theme}.ico", media_type="image/x-icon")
+
+    @app.get("/apple-touch-icon.png")
+    def apple_touch_icon():
+        return FileResponse(icons / f"{settings.theme}-180.png", media_type="image/png")
+
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        name = settings.app_title or "mailreports"
+        background = "#f3f5e6" if settings.theme == "olive" else "#eef2f8"
+        return JSONResponse({
+            "name": name, "short_name": name, "id": "/", "start_url": "/", "scope": "/", "display": "standalone",
+            "background_color": background, "theme_color": background,
+            "icons": [{"src": f"/static/icons/{settings.theme}-{size}.png", "sizes": f"{size}x{size}",
+                       "type": "image/png", "purpose": purpose}
+                      for size in (192, 512) for purpose in ("any", "maskable")],
+        }, media_type="application/manifest+json")
 
     @app.get("/")
     def overview(request: Request):
